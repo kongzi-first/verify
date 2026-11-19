@@ -1,0 +1,33 @@
+{
+  "profile": "kt2-knowledge-v1",
+  "target": "192.168.120.20",
+  "zone_commands": [
+    "ip address 192.168.120.20 32",
+    "ddos-mode detect-clean",
+    "bandwidth-limit destination-ip type icmp max-speed 500",
+    "bandwidth-limit destination-ip type udp max-speed 10000",
+    "bandwidth-limit destination-ip type udp mode strict"
+  ],
+  "normalized_actions": [
+    {
+      "action": "destination_rate_limit",
+      "variant": "icmp",
+      "parameters": {
+        "native_type": "icmp",
+        "limit": 500,
+        "unit": "pps"
+      },
+      "id": "icmp_limit"
+    },
+    {
+      "action": "destination_rate_limit",
+      "variant": "udp_general",
+      "parameters": {
+        "native_type": "udp",
+        "limit": 10000,
+        "unit": "Kbps"
+      },
+      "id": "udp_limit"
+    }
+  ]
+}

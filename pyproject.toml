@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kt2-verify"
+version = "0.1.0"
+description = "Window-scoped predeployment verification for AntiDDoS configurations"
+readme = "README.md"
+requires-python = ">=3.10"
+dynamic = ["dependencies"]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+report = ["matplotlib>=3.5"]
+
+[tool.setuptools]
+packages = [
+    "verify",
+    "verify.inputs",
+    "verify.rules",
+    "verify.effect",
+    "verify.vendor",
+    "verify.vendor.ndd",
+    "verify.vendor.mcp",
+    "verify.experiments",
+    "verify.tests",
+]
+package-dir = {verify = "."}
+include-package-data = false
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
+
+[tool.setuptools.package-data]
+verify = ["examples/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

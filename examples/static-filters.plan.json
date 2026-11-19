@@ -1,0 +1,39 @@
+{
+  "schema_version": "huawei-static-filters-v1",
+  "target": "192.168.120.20",
+  "definition_commands": [
+    "anti-ddos filter name ntpSource type udp",
+    "source-ip ip 198.18.0.0 24",
+    "source-port equal 123",
+    "fragment non",
+    "action drop",
+    "quit",
+    "anti-ddos filter name icmpShape type ip",
+    "protocol 1",
+    "packet-length min 40 max 40",
+    "action drop",
+    "quit",
+    "anti-ddos filter name tcpShape type tcp",
+    "source-ip ip 198.19.0.0 24",
+    "destination-port range 18080 18090",
+    "tcp-flag 16",
+    "fragment non",
+    "packet-length min 1400 max 1500",
+    "action drop",
+    "quit"
+  ],
+  "activation_commands": [
+    "ddos-zone name staticExample",
+    "ip address 192.168.120.20 32",
+    "ddos-mode detect-clean",
+    "anti-ddos filter attack alert-rate 1",
+    "apply anti-ddos filter name ntpSource preference 20",
+    "apply anti-ddos filter name icmpShape preference 10",
+    "apply anti-ddos filter name tcpShape preference 30",
+    "quit",
+    "interface GE0/0/0",
+    "anti-ddos flow-statistic enable",
+    "anti-ddos clean enable",
+    "quit"
+  ]
+}
