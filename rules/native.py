@@ -1,693 +1,462 @@
-"""Interpret the commands in one read-only AntiDDoS plan."""
-
+"""Compile actual command groups, independently of experiment profiles."""
 from __future__ import annotations
-
-import re
 import ipaddress
-from collections import Counter
-from dataclasses import dataclass, replace
+import re
+from dataclasses import replace
+from .model import Rule, Policy
 
-
-@dataclass(frozen=True)
-class NativeRule:
-    name: str
-    preference: int
-    match: dict
-    action: str = "drop"
-
-
-@dataclass(frozen=True)
-class NativeComponent:
-    name: str
-    action: str
-    variant: str
-    command: str
-    match: dict
-    parameters: dict
-
-
-@dataclass(frozen=True)
-class NativePolicy:
-    target: str
-    action: str
-    variant: str
-    command: str
-    match: dict
-    limit: int | None = None
-    unit: str | None = None
-    scope_note: str = ""
-    parameters: dict | None = None
-    collateral_checked: bool = True
-    rules: tuple[NativeRule, ...] = ()
-    components: tuple[NativeComponent, ...] = ()
-    actions: tuple[NativePolicy, ...] = ()
-    action_ids: tuple[str, ...] = ()
-    order_source: str = "single_action"
-
-
-_GENERAL = re.compile(r"bandwidth-limit destination-ip type (udp|udp-fragment|icmp|other) max-speed ([1-9][0-9]*)\Z")
-_DNS = re.compile(r"anti-ddos dns-request-limit source-ip other on max-rate ([1-9][0-9]*)\Z")
-_DNS_DOMAIN = re.compile(
-    r"anti-ddos dns-request-limit domain-name ([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]) max-rate ([1-9][0-9]*)\Z")
 _OBJECT = r'[A-Za-z][A-Za-z0-9_-]{0,63}'
 
 
-def _ipv4(value: object, label: str) -> str:
+def _ipv4(value, label):
     try:
-        if not isinstance(value, str):
-            raise ValueError
         return str(ipaddress.IPv4Address(value))
-    except ValueError as exc:
-        raise ValueError(f'{label} 必须是 IPv4 地址') from exc
+    except (ValueError, TypeError) as exc:
+        raise ValueError(label + ' 必须是 IPv4 地址') from exc
 
 
-def _object(value: object, label: str) -> str:
-    if not isinstance(value, str) or re.fullmatch(_OBJECT, value) is None:
-        raise ValueError(f'{label} 不是可解析的华为对象名')
-    return value
-
-
-def _positive(value: str, label: str, maximum: int | None = None) -> int:
+def _positive(value, label, maximum=None):
     result = int(value)
     if result <= 0 or maximum is not None and result > maximum:
-        raise ValueError(f'{label} 超出可解析范围')
+        raise ValueError(label + ' 超出可解析范围')
     return result
-_KNOWN = [
-    re.compile(pattern + r"\Z") for pattern in (
-        r"bandwidth-limit destination-ip type udp mode strict",
-        r"dynamic-blacklist-mode auto",
-        r"anti-ddos dynamic-blacklist action drop",
-        r"anti-ddos (syn|ack)-flood defend alert-(rate|speed) [0-9]+",
-        r"anti-ddos first-packet-check (syn|tcp) interval lower-limit [0-9]+ upper-limit [0-9]+",
-        r"anti-ddos http-flood concurrent-connection alert-number [0-9]+",
-        r"anti-ddos http-flood slow-attack-check content-length [0-9]+ payload-length [0-9]+ packet-number 10",
-        r"anti-ddos tls-flood concurrent-connection alert-number [0-9]+",
-        r"anti-ddos https-flood ssl-defend",
-        r"anti-ddos https-flood ssl-defend (incomplete|empty)-session enable",
-        r"anti-ddos https-flood ssl-defend (incomplete|empty)-session illegal-session-num [0-9]+ interval [0-9]+",
-    )
+
+
+# Group parameters first; command line position does not identify an action.
+# Syntax recognition does not establish device support or enforcement semantics.
+_PARAMETERS = [
+    (r'ip address ([0-9.]+) 32', 'target', str),
+    (r'ddos-mode (detect-only|detect-clean)', 'ddos_mode', str),
+    (r'anti-ddos (syn|ack|syn-ack)-flood defend alert-(rate|speed) ([1-9][0-9]*)', '{0}:{1}', int),
+    (r'anti-ddos (http|tls)-flood concurrent-connection alert-number ([1-9][0-9]*)', '{0}:concurrent', int),
+    (r'bandwidth-limit destination-ip type (udp|tcp) mode (strict|loose)', 'bandwidth_mode:{0}', str),
+    (r'anti-ddos ack-flood session-check mode (auto|strict)(?: start-delay ([1-9][0-9]*))?', 'ack_mode', str),
+    (r'anti-ddos ack-flood session-check alert-rate ([1-9][0-9]*)', 'ack:session_rate', int),
+    (r'anti-ddos (syn|syn-ack)-flood source-detect mode (basic|advanced)', '{0}:source_mode', str),
+    (r'anti-ddos tcp-connection-flood alert-rate ([1-9][0-9]*)', 'connection:alert-rate', int),
+    (r'anti-ddos http-flood defend alert-request ([1-9][0-9]*)', 'http:alert', int),
+]
+_FLAGS = {'dynamic-blacklist-mode auto', 'anti-ddos dynamic-blacklist action drop',
+          'anti-ddos https-flood ssl-defend', 'anti-ddos ack-flood session-check enable',
+          'anti-ddos ack-flood session-check',
+          'anti-ddos syn-flood source-detect', 'anti-ddos syn-ack-flood source-detect',
+          'anti-ddos https-flood ssl-defend incomplete-session enable',
+          'anti-ddos https-flood ssl-defend empty-session enable',
+          'anti-ddos http-flood illegal-session-check multi-method-check enable'}
+_ACTIONS = [
+    (r'bandwidth-limit destination-ip type (udp|tcp|udp-fragment|tcp-fragment|icmp|icmp-fragment|other) max-speed ([1-9][0-9]*)', 'bandwidth'),
+    (r'anti-ddos dns-request-limit source-ip other on max-rate ([1-9][0-9]*)', 'dns_source'),
+    (r'anti-ddos dns-request-limit domain-name ([a-zA-Z0-9.-]+) max-rate ([1-9][0-9]*)', 'dns_domain'),
+    (r'anti-ddos dns format-check alert-rate ([1-9][0-9]*)', 'dns_format'),
+    (r'anti-ddos first-packet-check (syn|tcp) interval lower-limit ([0-9]+) upper-limit ([0-9]+)', 'first'),
+    (r'anti-ddos http-flood slow-attack-check content-length ([1-9][0-9]*) payload-length ([1-9][0-9]*) packet-number ([1-9][0-9]*)', 'http_slow'),
+    (r'anti-ddos https-flood ssl-defend (incomplete|empty)-session illegal-session-num ([1-9][0-9]*) interval ([1-9][0-9]*)', 'tls'),
+    (r'anti-ddos dynamic-blacklist-item ip ([0-9.]+) time-out ([1-9][0-9]*) zone destination-ip ([0-9.]+)', 'blacklist'),
+    (r'undo anti-ddos dynamic-blacklist-item ip ([0-9.]+) zone destination-ip ([0-9.]+)', 'unblacklist'),
+    (r'anti-ddos tcp-connection-flood rate-check(?: connection-num ([1-9][0-9]*)(?: interval ([1-9][0-9]*))?)?', 'connection_rate'),
+    (r'anti-ddos destination-ip session-limit protocol tcp max-speed ([1-9][0-9]*)', 'session_rate'),
+    (r'anti-ddos blacklist-zone-item ip ([0-9.]+)(?: ([0-9.]+))?', 'zone_blacklist'),
+    (r'anti-ddos (tcp-abnormal|udp-malformed)-flood(?: alert-rate ([1-9][0-9]*))?', 'protocol_anomaly'),
+    (r'anti-ddos http-flood (post|other)-method-check illegal-ratio ([1-9][0-9]*) request-number ([1-9][0-9]*) interval ([1-9][0-9]*) cycle-number ([1-9][0-9]*)', 'http_method'),
+    (r'anti-ddos http-flood high-freq-request(?: request-num ([1-9][0-9]*)(?: interval ([1-9][0-9]*))?(?: cycle-number ([1-9][0-9]*))?)?', 'http_frequency'),
+    (r'anti-ddos http-flood large-resource resource-size ([1-9][0-9]*) illegal-ratio ([1-9][0-9]*) min-number ([1-9][0-9]*) interval ([1-9][0-9]*)', 'http_resource'),
+    (r'anti-ddos http-flood illegal-session-check multi-method-check illegal-session-num ([1-9][0-9]*) interval ([1-9][0-9]*)', 'http_multiple'),
 ]
 
 
-def _parse_native_plan(plan: dict) -> NativePolicy:
-    """The command text is authoritative; normalized_actions checks its interpretation."""
-    if isinstance(plan.get('normalized_actions'), list) and len(plan['normalized_actions']) > 32:
-        raise ValueError('组合最多32个动作')
-    schema = plan.get('schema_version')
-    if plan.get('profile') == 'kt2-ACK-observation-transition-1':
-        return _parse_ack_observation_plan(plan)
-    if isinstance(plan.get('normalized_actions'), list) and len(plan['normalized_actions']) > 1:
-        return _parse_multiple_actions(plan)
-    zone_lines = plan.get('zone_commands')
-    if schema in {'v2-ack-synack-combo-research-plan-1',
-                  'v2-ack-synack-combo-feedback300-plan-1',
-                  'huawei-ack-synack-combo-v1'} or \
-            isinstance(zone_lines, list) and \
-            'anti-ddos syn-ack-flood source-detect' in zone_lines:
-        return _parse_ack_synack_combo_plan(plan)
-    if 'definition_commands' in plan or 'filter_definitions' in plan:
-        if schema in {'v2-ipfragment-proto253-dual-length-research-plan-1',
-                      'v2-icmpfragment-proto1-dual-length-research-plan-1',
-                      'huawei-fragment-first-last-v1'}:
-            return _parse_dual_fragment_plan(plan)
-        # Preserve the calibrated payload dialect and its strict consistency
-        # checks. Other payloads require an explicit byte-space model.
-        definitions = plan.get('definition_commands')
-        if isinstance(plan.get('filter_name'), str) and \
-                re.fullmatch(r'v2p_f[0-9a-f]{12}', plan['filter_name']) and \
-                isinstance(definitions, list) and any(
-                    isinstance(line, str) and line.startswith('fingerprint ') for line in definitions):
-            return _known_payload_plan(plan)
-        from .filters import parse_filters
-        return parse_filters(plan)
-    if plan.get('global_commands') not in (None, []):
-        raise ValueError('普通原生计划不支持额外全局命令')
-    if plan.get("profile") != "kt2-knowledge-v1":
-        raise ValueError("不支持这份 plan 的设备配置版本")
-    target = _ipv4(plan.get("target"), "plan.target")
-    lines = plan.get("zone_commands")
-    actions = plan.get("normalized_actions")
-    if not isinstance(target, str) or not isinstance(lines, list) or not isinstance(actions, list) or len(actions) != 1:
-        raise ValueError("需要一份含单个原生动作的待下发 plan")
-    if not all(isinstance(line, str) for line in lines) or \
-            lines[:2] != [f"ip address {target} 32", "ddos-mode detect-clean"]:
-        raise ValueError("命令中的目标 IP 或防护模式与 plan 不一致")
-    rates = []
-    dns = []
-    dns_domain = []
-    for line in lines[2:]:
-        if match := _GENERAL.fullmatch(line):
-            rates.append((line, match.group(1), int(match.group(2))))
-        elif match := _DNS.fullmatch(line):
-            dns.append((line, int(match.group(1))))
-        elif match := _DNS_DOMAIN.fullmatch(line):
-            dns_domain.append((line, match.group(1), int(match.group(2))))
-        elif not any(pattern.fullmatch(line) for pattern in _KNOWN):
-            raise ValueError("无法解释的设备命令: " + line)
-    item = actions[0]
-    family, variant = item.get("action"), item.get("variant")
-    parameters = item.get("parameters") or {}
-    base = {"dstIP": target}
-    if family == "destination_rate_limit":
-        types = {"udp_general": ("udp", "Kbps"), "udp_fragment": ("udp-fragment", "Kbps"),
-                 "icmp": ("icmp", "pps"), "other_ip": ("other", "Kbps")}
-        if variant not in types or len(rates) != 1 or dns or dns_domain:
-            raise ValueError("目的地址限速命令与动作不一致")
-        kind, unit = types[variant]
-        line, observed_kind, limit = rates[0]
-        if observed_kind != kind or parameters != {"native_type": kind, "limit": limit, "unit": unit}:
-            raise ValueError("命令里的限值、类型或单位与 plan 不一致")
-        if variant == "udp_general":
-            if lines[2:] != [line, "bandwidth-limit destination-ip type udp mode strict"]:
-                raise ValueError("普通 UDP 限速命令与 strict 模式不一致")
-            return NativePolicy(target, family, variant, line,
-                                {**base, "proto": 17, "dstPort": {"not_in": [53, 5060, 443]}},
-                                limit, unit,
-                                "普通 UDP 限速按目的 IP + UDP，排除 DNS/SIP/QUIC；CPU 分配不影响作用范围")
-        if lines[2:] != [line]:
-            raise ValueError("设备命令包含与限速动作不符的额外配置")
-        if variant == "udp_fragment":
-            selector = {**base, "proto": 17, "frag": 1}
-            return NativePolicy(target, family, variant, line, selector, limit, unit,
-                                "分片识别和限速计数按设备实现处理")
-        if variant == "icmp":
-            return NativePolicy(target, family, variant, line,
-                                {**base, "proto": 1}, limit, unit,
-                                "ICMP 限速按目的 IP + ICMP 协议")
-        selector = {**base, "proto": {"not_in": [1, 6, 17]}}
-        return NativePolicy(target, family, variant, line, selector, limit, unit)
-    if rates:
-        raise ValueError("设备限速命令与动作类型不一致")
-    if family == "dns_source_query_rate_limit" and variant == "query":
-        if len(dns) != 1 or lines[2:] != [dns[0][0]] or \
-                parameters != {"source_query_pps_per_cpu": dns[0][1], "mode": "on"}:
-            raise ValueError("DNS 源限速命令与动作参数不一致")
-        return NativePolicy(target, family, variant, dns[0][0],
-                            {**base, "proto": 17, "dstPort": 53, "dns_query": 1},
-                            dns[0][1], "pps_per_cpu",
-                            "DNS 查询按目的 IP + UDP/53 + DPI 识别；每 CPU 每源限速")
-    if family == "dns_exact_domain_query_limit" and variant == "exact_domain":
-        if (len(dns_domain) != 1 or lines[2:] != [dns_domain[0][0]] or
-                parameters != {"domain": dns_domain[0][1],
-                               "rate_pps_per_cpu": dns_domain[0][2]} or
-                dns_domain[0][2] > 2_000_000 or rates or dns):
-            raise ValueError("DNS 域名限速命令与动作参数不一致")
-        line, domain, rate = dns_domain[0]
-        return NativePolicy(target, family, variant, line,
-                            {**base, "proto": 17, "dstPort": 53,
-                             "dns_query": 1, "dns_qname": domain},
-                            rate, "pps_per_cpu_domain",
-                            "DNS 域名限速是每 CPU 的域名阈值；设备实际起效仍需抓包验证",
-                            parameters=parameters)
-    if dns:
-        raise ValueError("DNS 限速命令与动作类型不一致")
-    if family == "tcp_syn_rate_defend" and variant == "target_rate_only":
-        if len(lines[2:]) != 2:
-            raise ValueError("SYN 速率防护必须恰有两条告警命令")
-        rate = re.fullmatch(r"anti-ddos syn-flood defend alert-rate ([1-9][0-9]*)", lines[2])
-        speed = re.fullmatch(r"anti-ddos syn-flood defend alert-speed ([1-9][0-9]*)", lines[3])
-        if not rate or not speed:
-            raise ValueError("SYN 速率防护命令次序或数值无效")
-        expected = {"alert_pps": int(rate.group(1)), "alert_kbps": int(speed.group(1))}
-        if parameters != expected or not 1 <= expected['alert_pps'] <= 100_000_000 or \
-                not 1 <= expected['alert_kbps'] <= 100_000_000:
-            raise ValueError("SYN 速率防护参数与原生命令不一致")
-        return NativePolicy(target, family, variant, lines[2],
-                            {**base, "proto": 6, "tcp_syn": 1, "tcp_ack": 0},
-                            scope_note="目标 SYN 速率触发与设备实际丢包行为未知；静态范围不能预测正常握手时延",
-                            parameters=expected, collateral_checked=False)
-    if family == "tcp_first_packet_discard" and variant in {"syn", "ack"}:
-        kind = "syn" if variant == "syn" else "tcp"
-        matches = ([re.fullmatch(fr"anti-ddos {variant}-flood defend alert-{field} ([0-9]+)", line)
-                    for field, line in zip(("rate", "speed"), lines[2:4])] +
-                   [re.fullmatch(fr"anti-ddos first-packet-check {kind} interval lower-limit ([0-9]+) upper-limit ([0-9]+)",
-                                 lines[4])] if len(lines[2:]) == 3 else [])
-        if not matches or not all(matches):
-            raise ValueError("缺少 TCP 首包检查命令")
-        expected = {"lower_ms": int(matches[2].group(1)), "upper_ms": int(matches[2].group(2)),
-                    "alert_pps": int(matches[0].group(1)), "alert_kbps": int(matches[1].group(1))}
-        if parameters != expected:
-            raise ValueError("TCP 首包检查命令数值与动作参数不一致")
-        if variant == "syn":
-            match = {**base, "proto": 6, "tcp_syn": 1, "tcp_ack": 0}
-        else:
-            match = {**base, "proto": 6, "tcp_ack": 1, "tcp_rst": 0}
-        return NativePolicy(target, family, variant, "anti-ddos first-packet-check", match,
-                            scope_note="首包状态和触发阈值不能在静态范围中表达",
-                            parameters=expected, collateral_checked=False)
-    if family == "http_slow_post_check" and variant == "slow_post":
-        if len(lines[2:]) != 4 or lines[2:4] != ["dynamic-blacklist-mode auto",
-                "anti-ddos dynamic-blacklist action drop"]:
-            raise ValueError("缺少 HTTP 慢速攻击检查命令")
-        concurrent = re.fullmatch(r"anti-ddos http-flood concurrent-connection alert-number ([0-9]+)", lines[4])
-        slow = re.fullmatch(r"anti-ddos http-flood slow-attack-check content-length ([0-9]+) payload-length ([0-9]+) packet-number 10", lines[5])
-        if not concurrent or not slow:
-            raise ValueError("缺少 HTTP 慢速攻击检查命令")
-        expected = {"concurrent_connections": int(concurrent.group(1)),
-                    "content_length_bytes": int(slow.group(1)),
-                    "payload_length_bytes": int(slow.group(2)), "packet_number": 10}
-        if parameters != expected:
-            raise ValueError("HTTP 慢速攻击检查命令数值与动作参数不一致")
-        return NativePolicy(target, family, variant, "anti-ddos http-flood slow-attack-check",
-                            {**base, "proto": 6, "dstPort": 80},
-                            scope_note="HTTP 慢速检查识别 TCP/80；动态黑名单是命中后的设备动作",
-                            parameters=expected, collateral_checked=False)
-    if family == "tls_session_anomaly_check" and variant in {"incomplete", "empty"}:
-        if len(lines[2:]) != 6 or lines[2:4] != ["dynamic-blacklist-mode auto",
-                "anti-ddos dynamic-blacklist action drop"] or \
-                lines[5:7] != ["anti-ddos https-flood ssl-defend",
-                              f"anti-ddos https-flood ssl-defend {variant}-session enable"]:
-            raise ValueError("缺少 TLS 会话检查命令")
-        concurrent = re.fullmatch(r"anti-ddos tls-flood concurrent-connection alert-number ([0-9]+)", lines[4])
-        sessions = re.fullmatch(
-            fr"anti-ddos https-flood ssl-defend {variant}-session illegal-session-num ([0-9]+) interval ([0-9]+)",
-            lines[7])
-        if not concurrent or not sessions:
-            raise ValueError("缺少 TLS 会话检查命令")
-        expected = {"concurrent_connections": int(concurrent.group(1)),
-                    "illegal_session_num": int(sessions.group(1)), "interval_seconds": int(sessions.group(2))}
-        if parameters != expected:
-            raise ValueError("TLS 会话检查命令数值与动作参数不一致")
-        return NativePolicy(target, family, variant, "anti-ddos https-flood ssl-defend",
-                            {**base, "proto": 6, "dstPort": 443},
-                            scope_note="TLS 会话检查识别 TCP/443；动态黑名单是命中后的设备动作",
-                            parameters=expected, collateral_checked=False)
-    raise ValueError("尚不支持这类原生动作")
-
-
-def _parse_ack_observation_plan(plan: dict) -> NativePolicy:
-    """Interpret the actual same-zone compiler dialect; no state is inferred."""
-    target = _ipv4(plan.get('target'), 'plan.target')
-    zone = plan.get('zone');mode = plan.get('ddos_mode')
-    if (type(plan.get('schema')) is not int or plan['schema'] != 1
-            or not isinstance(zone, str) or not re.fullmatch(r'pbx_oack[0-9a-f]{12}', zone)
-            or mode not in {'detect-only', 'detect-clean'}
-            or plan.get('semantic_kind') != 'same_owned_observation_zone_before_flow_birth_then_mode_only_transition'
-            or plan.get('dynamic_blacklist') is not False or plan.get('saved_to_startup') is not False
-            or plan.get('global_commands') not in (None, [])):
-        raise ValueError('ACK观察切换对象、模式或配置版本不一致')
-    if any(plan.get(key) not in (None, []) for key in
-           ('definition_commands', 'filter_definitions', 'activation_commands')):
-        raise ValueError('ACK观察切换计划包含未解释的过滤或激活命令')
-    lines = plan.get('zone_commands')
-    if (not isinstance(lines, list) or len(lines) != 6
-            or lines[:2] != [f'ip address {target} 32', 'ddos-mode ' + mode]
-            or lines[4:] != ['anti-ddos ack-flood session-check enable',
-                             'anti-ddos ack-flood session-check mode auto']):
-        raise ValueError('ACK会话检查命令缺失或含未解释配置')
-    rate = re.fullmatch(r'anti-ddos ack-flood defend alert-rate ([1-9][0-9]*)', lines[2])
-    speed = re.fullmatch(r'anti-ddos ack-flood defend alert-speed ([1-9][0-9]*)', lines[3])
-    if not rate or not speed:
-        raise ValueError('ACK观察切换阈值命令无效')
-    parameters = {'enabled': True, 'mode': 'auto',
-                  'alert_pps': _positive(rate[1], 'ACK告警率', 100_000_000),
-                  'alert_kbps': _positive(speed[1], 'ACK告警速率', 100_000_000)}
-    if plan.get('normalized_actions') != [{'action': 'native_ACK_session_check',
-                                         'variant': 'auto', 'parameters': parameters}]:
-        raise ValueError('ACK会话检查动作与实际命令不一致')
-    if Counter(plan.get('interface_prerequisites') or []) != Counter(
-            ['anti-ddos flow-statistic enable', 'anti-ddos clean enable']):
-        raise ValueError('ACK会话检查接口前提不完整')
-    return NativePolicy(target, 'tcp_ack_session_check', 'same_observer_auto',
-        'anti-ddos ack-flood session-check mode auto',
-        {'dstIP': target, 'proto': 6, 'tcp_syn': 0, 'tcp_ack': 1, 'tcp_rst': 0},
-        parameters={**parameters, 'ddos_mode': mode, 'observer_id': zone}, collateral_checked=False,
-        scope_note='仅解释ACK会话检查命令；同一观察对象在流出生前建立及其持续状态不能由当前有限窗口推断，效果仍需原生资格。')
-
-
-def _known_payload_plan(plan: dict) -> NativePolicy:
-    """Accept only the existing calibrated lab dialect, not arbitrary CLI text."""
-    f, z = plan.get('filter_name'), plan.get('zone_name')
-    if not isinstance(f, str) or re.fullmatch(r'v2p_f[0-9a-f]{12}', f) is None or z != 'v2p_z' + f[5:]:
-        raise ValueError('载荷试验对象标识不匹配')
-    target = '192.168.120.20'
-    expected = dict(filter_name=f, zone_name=z, global_commands=[],
-        definition_commands=[f'anti-ddos filter name {f} type udp',
-            f'destination-ip ip {target} 32', 'destination-port equal 18082',
-            'fragment non', 'packet-length min 92 max 92',
-            'fingerprint offset 0 content ' + 'A' * 64, 'action drop', 'quit'],
-        activation_commands=[f'ddos-zone name {z}', f'ip address {target} 32',
-            'ddos-mode detect-clean', 'anti-ddos filter attack alert-rate 1',
-            f'apply anti-ddos filter name {f} preference 1', 'quit',
-            'interface GE0/0/0', 'anti-ddos flow-statistic enable', 'anti-ddos clean enable', 'quit'])
-    if plan != expected:
-        raise ValueError('载荷试验命令超出已校准的完整A×64模板')
-    return NativePolicy(target, 'udp_payload_filter', 'known_a64',
-        expected['definition_commands'][5],
-        {'dstIP': target, 'proto': 17, 'dstPort': 18082, 'frag': 0,
-         'ip_len': 92, 'payload_class': 'a64'},
-        scope_note='A×64 载荷模板按完整报文匹配',
-        parameters={'payload': 'A' * 64, 'ip_length': 92, 'alert_pps': 1})
-
-
-def _parse_dual_fragment_plan(plan: dict) -> NativePolicy:
-    """Parse two Huawei IP filters from commands, with parameters read from the CLI."""
-    lines = plan.get('definition_commands')
-    if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
-        raise ValueError('过滤器定义命令必须是字符串列表')
-    blocks = []
-    cursor = 0
-    while cursor < len(lines):
-        header = re.fullmatch(rf'anti-ddos filter name ({_OBJECT}) type ip', lines[cursor])
-        if header is None:
-            raise ValueError('无法解析过滤器定义头')
-        name = _object(header.group(1), '过滤器名')
-        cursor += 1
-        body = []
-        while cursor < len(lines) and lines[cursor] != 'quit':
-            body.append(lines[cursor])
-            cursor += 1
-        if cursor == len(lines):
-            raise ValueError('过滤器定义缺少 quit')
-        cursor += 1
-        if len(body) != 5:
-            raise ValueError('过滤器定义必须包含目标、协议、分片、长度和动作')
-        fields = {}
-        for line in body:
-            if match := re.fullmatch(r'destination-ip ip (\d+\.\d+\.\d+\.\d+) 32', line):
-                key, value = 'target', _ipv4(match.group(1), '过滤器目标')
-            elif match := re.fullmatch(r'protocol ([0-9]+)', line):
-                key, value = 'protocol', int(match.group(1))
-                if value > 255:
-                    raise ValueError('IP 协议号超出 0–255')
-            elif match := re.fullmatch(r'fragment (first|last)', line):
-                key, value = 'position', match.group(1)
-            elif match := re.fullmatch(r'packet-length min ([0-9]+) max ([0-9]+)', line):
-                minimum, maximum = map(int, match.groups())
-                if not 20 <= minimum <= maximum <= 65535:
-                    raise ValueError('IP 报文长度区间无效')
-                key, value = 'length_range', (minimum, maximum)
-            elif line == 'action drop':
-                key, value = 'action', 'drop'
-            else:
-                raise ValueError('无法解释的过滤器命令: ' + line)
-            if key in fields:
-                raise ValueError('过滤器命令重复: ' + key)
-            fields[key] = value
-        if set(fields) != {'target', 'protocol', 'position', 'length_range', 'action'}:
-            raise ValueError('过滤器定义缺少必要命令')
-        blocks.append({'name': name, **fields})
-    if len(blocks) != 2 or {block['position'] for block in blocks} != {'first', 'last'} or \
-            len({block['name'] for block in blocks}) != 2 or \
-            len({block['target'] for block in blocks}) != 1 or \
-            len({block['protocol'] for block in blocks}) != 1:
-        raise ValueError('需要同一目标和协议的一条首片及一条末片丢弃规则')
-    by_position = {block['position']: block for block in blocks}
-    target = blocks[0]['target']
-    protocol = blocks[0]['protocol']
-    if plan.get('target') is not None and _ipv4(plan['target'], 'plan.target') != target:
-        raise ValueError('plan.target 与过滤器目标不一致')
-    for key, position in [('first_filter_name', 'first'), ('last_filter_name', 'last')]:
-        if key in plan and plan[key] != by_position[position]['name']:
-            raise ValueError(f'{key} 与过滤器定义不一致')
-    legacy_protocol = {
-        'v2-ipfragment-proto253-dual-length-research-plan-1': 253,
-        'v2-icmpfragment-proto1-dual-length-research-plan-1': 1,
-    }.get(plan.get('schema_version'))
-    if legacy_protocol is not None and protocol != legacy_protocol:
-        raise ValueError('旧版 plan 的协议标识与华为 protocol 命令不一致')
-
-    active = plan.get('activation_commands')
-    if not isinstance(active, list) or not all(isinstance(line, str) for line in active):
-        raise ValueError('激活命令必须是字符串列表')
-    if len(active) < 9 or not (match := re.fullmatch(rf'ddos-zone name ({_OBJECT})', active[0])):
-        raise ValueError('缺少 ddos-zone 定义')
-    zone = _object(match.group(1), '防护区域名')
-    if 'zone_name' in plan and plan['zone_name'] != zone:
-        raise ValueError('plan.zone_name 与命令不一致')
-    try:
-        zone_end = active.index('quit', 1)
-    except ValueError as exc:
-        raise ValueError('防护区域命令缺少 quit') from exc
-    zone_lines = active[1:zone_end]
-    address = f'ip address {target} 32'
-    if zone_lines.count(address) != 1 or zone_lines.count('ddos-mode detect-clean') != 1:
-        raise ValueError('防护区域目标或清洗模式与过滤器不一致')
-    remaining = [line for line in zone_lines if line not in {address, 'ddos-mode detect-clean'}]
-    alert = []
-    applies = {}
-    for line in remaining:
-        if match := re.fullmatch(r'anti-ddos filter attack alert-rate ([0-9]+)', line):
-            alert.append(_positive(match.group(1), '过滤器告警率'))
-        elif match := re.fullmatch(rf'apply anti-ddos filter name ({_OBJECT}) preference ([0-9]+)', line):
-            name = match.group(1)
-            if name in applies:
-                raise ValueError('重复应用同一过滤器')
-            applies[name] = _positive(match.group(2), '过滤器 preference')
-        else:
-            raise ValueError('无法解释的防护区域命令: ' + line)
-    if len(alert) != 1 or set(applies) != {block['name'] for block in blocks} or \
-            len(set(applies.values())) != 2:
-        raise ValueError('两条过滤器必须各应用一次且 preference 不同')
-    interface = active[zone_end + 1:]
-    if len(interface) != 4 or \
-            re.fullmatch(r'interface [A-Za-z][A-Za-z0-9/._-]*', interface[0]) is None or \
-            set(interface[1:3]) != {'anti-ddos flow-statistic enable',
-                                    'anti-ddos clean enable'} or interface[3] != 'quit':
-        raise ValueError('入口接口命令与过滤器激活语法不符')
-    if plan.get('global_commands') not in (None, []):
-        raise ValueError('这类双过滤器计划不支持额外全局命令')
-    common = {'dstIP': target, 'proto': protocol, 'frag': 1}
-    def length_selector(block):
-        minimum, maximum = block['length_range']
-        return minimum if minimum == maximum else {'range': [minimum, maximum]}
-    rules = tuple(NativeRule(block['name'], applies[block['name']],
-                             {**common,
-                              'fragment_position': 1 if block['position'] == 'first' else 3,
-                              'ip_len': length_selector(block)})
-                  for block in (by_position['first'], by_position['last']))
-    action = 'icmp_fragment_dual_filter' if protocol == 1 else 'ip_fragment_dual_filter'
-    return NativePolicy(target, action, 'first_last_lengths',
-                        'two native IP fragment filters', common,
-                        scope_note='逐条解析华为过滤器命令；两个静态丢弃规则按并集作用',
-                        parameters={'ip_protocol': protocol,
-                                    'first_ip_length': length_selector(by_position['first']),
-                                    'last_ip_length': length_selector(by_position['last']),
-                                    'alert_pps': alert[0],
-                                    'interface': interface[0].removeprefix('interface ')},
-                        rules=rules)
-
-
-def _parse_ack_synack_combo_plan(plan: dict) -> NativePolicy:
-    """Read Huawei ACK and SYN-ACK command arguments rather than fixed trial values."""
-    _object(plan.get('zone'), '防护区域名')
-    lines = plan.get('zone_commands')
-    if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines) or len(lines) != 7:
-        raise ValueError('ACK/SYN-ACK 组合需要七条区域命令')
-    fields = {}
-    commands = {}
+def _port_groups(lines):
+    """Read nested destination-port contexts before interpreting zone settings."""
+    plain, groups, current = [], [], None
     for line in lines:
-        if match := re.fullmatch(r'ip address (\d+\.\d+\.\d+\.\d+) 32', line):
-            key, value = 'target', _ipv4(match.group(1), '区域目标')
-        elif line == 'ddos-mode detect-clean':
-            key, value = 'mode', 'detect-clean'
-        elif match := re.fullmatch(r'anti-ddos ack-flood defend alert-rate ([0-9]+)', line):
-            key, value = 'ack_rate', _positive(match.group(1), 'ACK 告警率')
-        elif match := re.fullmatch(r'anti-ddos ack-flood defend alert-speed ([0-9]+)', line):
-            key, value = 'ack_speed', _positive(match.group(1), 'ACK 告警速度')
-        elif match := re.fullmatch(r'anti-ddos first-packet-check tcp interval lower-limit ([0-9]+) upper-limit ([0-9]+)', line):
-            lower, upper = map(int, match.groups())
-            if lower > upper:
-                raise ValueError('TCP 首包检查的时间上下限反向')
-            key, value = 'ack_interval', (lower, upper)
-        elif match := re.fullmatch(r'anti-ddos syn-ack-flood defend alert-rate ([0-9]+)', line):
-            key, value = 'synack_rate', _positive(match.group(1), 'SYN-ACK 告警率')
-        elif line == 'anti-ddos syn-ack-flood source-detect':
-            key, value = 'source_detect', True
+        line = ' '.join(line.strip().split())
+        if match := re.fullmatch(rf'anti-ddos destination-port name ({_OBJECT})', line):
+            if current is not None: groups.append(current)
+            current = {'name': match[1], 'limits': []}
+        elif current is not None:
+            if line == 'quit':
+                groups.append(current)
+                current = None
+            elif match := re.fullmatch(r'group-id ([0-9]+)', line):
+                current['group_id'] = int(match[1])
+            elif match := re.fullmatch(r'port-range ([0-9]+) ([0-9]+)', line):
+                lo, hi = map(int, match.groups())
+                if not 0 <= lo <= hi <= 65535: raise ValueError('目的端口组范围无效')
+                current['ports'] = {'range': [lo, hi]}
+            elif match := re.fullmatch(r'source-limit (packets-threshold|bandwidth-threshold) ([1-9][0-9]*)', line):
+                current['limits'].append((match[1], int(match[2]), line))
+            else: raise ValueError('无法解释的目的端口组命令: ' + line)
+        else: plain.append(line)
+    if current is not None: groups.append(current)
+    for group in groups:
+        if 'ports' not in group or not group['limits']: raise ValueError('目的端口组缺少范围或限速动作')
+    return plain, groups
+
+
+def _command_rules(plan):
+    lines = plan.get('zone_commands', [])
+    if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
+        raise ValueError('zone_commands 必须是命令列表')
+    lines = [' '.join(line.strip().split()) for line in lines]
+    lines, port_groups = _port_groups(lines)
+    if len(set(lines)) != len(lines): raise ValueError('重复设备命令')
+    fields, commands, singles = {}, {}, []
+    for line in lines:
+        found = False
+        if line in _FLAGS:
+            key, value, found = line, True, True
         else:
-            raise ValueError('无法解释的组合区域命令: ' + line)
-        if key in fields:
-            raise ValueError('组合区域命令重复: ' + key)
-        fields[key] = value
-        commands[key] = line
-    required = {'target', 'mode', 'ack_rate', 'ack_speed', 'ack_interval',
-                'synack_rate', 'source_detect'}
-    if set(fields) != required:
-        raise ValueError('组合区域命令缺少必要动作')
-    target = fields['target']
+            for pattern, name, convert in _PARAMETERS:
+                if m := re.fullmatch(pattern, line):
+                    key, value, found = name.format(*m.groups()), convert(m.groups()[-1]), True
+                    if key == 'ack_mode':
+                        value = m[1]
+                        if m[2] is not None:
+                            fields['ack_start_delay'] = int(m[2])
+                            commands['ack_start_delay'] = line
+                    break
+        if found:
+            if key in fields: raise ValueError('冲突设备命令: ' + line)
+            fields[key], commands[key] = value, line
+            continue
+        for pattern, name in _ACTIONS:
+            if m := re.fullmatch(pattern, line):
+                singles.append((name, m.groups(), line))
+                break
+        else: raise ValueError('无法解释的设备命令: ' + line)
+    target = _ipv4(fields.get('target', plan.get('target')), '区域目标')
     if plan.get('target') is not None and _ipv4(plan['target'], 'plan.target') != target:
-        raise ValueError('plan.target 与区域命令不一致')
-    readback = plan.get('readback_required')
-    if not isinstance(readback, list) or not all(isinstance(line, str) for line in readback) or \
-            Counter(readback) != Counter(lines):
-        raise ValueError('回读要求与组合区域命令不一致')
-    prerequisites = plan.get('interface_prerequisites')
-    if not isinstance(prerequisites, list) or \
-            not all(isinstance(line, str) for line in prerequisites) or \
-            Counter(prerequisites) != Counter(['anti-ddos flow-statistic enable',
-                                               'anti-ddos clean enable']):
-        raise ValueError('组合入口接口前提命令不完整')
-    if plan.get('native_action') not in (None, 'ack_first_packet_plus_synack_source_detect'):
-        raise ValueError('native_action 与命令不一致')
-    lower, upper = fields['ack_interval']
-    components = (
-        NativeComponent('ack_first_packet', 'tcp_first_packet_discard', 'ack',
-                        commands['ack_interval'],
-                        {'dstIP': target, 'proto': 6, 'tcp_syn': 0,
-                         'tcp_ack': 1, 'tcp_rst': 0},
-                        {'alert_pps': fields['ack_rate'], 'alert_kbps': fields['ack_speed'],
-                         'lower_ms': lower, 'upper_ms': upper}),
-        NativeComponent('synack_source_detect', 'synack_source_detect', 'source_detect',
-                        commands['source_detect'],
-                        {'dstIP': target, 'proto': 6, 'tcp_syn': 1,
-                         'tcp_ack': 1, 'tcp_rst': 0},
-                        {'alert_pps': fields['synack_rate']}),
-    )
-    return NativePolicy(target, 'ack_first_packet_plus_synack_source_detect',
-                        'research_combo', 'ACK first-packet check + SYN-ACK source detect',
-                        {'dstIP': target, 'proto': 6},
-                        scope_note='逐条解析华为命令；有状态动作在窗口内分别计算',
-                        parameters={'ack_alert_pps': fields['ack_rate'],
-                                    'ack_alert_kbps': fields['ack_speed'],
-                                    'synack_alert_pps': fields['synack_rate']},
-                        components=components)
+        raise ValueError('plan.target 与区域目标不一致')
+    mode = fields.get('ddos_mode', 'detect-clean')
+    if plan.get('ddos_mode', mode) != mode: raise ValueError('ddos_mode 与实际命令不一致')
+    dynamic = bool(fields.get('dynamic-blacklist-mode auto') and fields.get('anti-ddos dynamic-blacklist action drop'))
+    if 'dynamic_blacklist' in plan and plan['dynamic_blacklist'] != dynamic:
+        raise ValueError('dynamic_blacklist 与实际命令不一致')
+    base, rules = {'dstIP': target}, []
+    consumed = {'target', 'ddos_mode', 'dynamic-blacklist-mode auto', 'anti-ddos dynamic-blacklist action drop'}
+
+    def take(key, default=None):
+        consumed.add(key)
+        return fields.get(key, default)
+
+    def thresholds(kind):
+        return {key: value for key, value in [('alert_pps', take(kind + ':rate')),
+                ('alert_kbps', take(kind + ':speed'))] if value is not None}
+
+    def add(action, variant, line, selector, params=None, limit=None, unit=None, identity=''):
+        rules.append(Rule(target, action, variant, line, {**base, **selector}, limit, unit,
+                          parameters={**(params or {}), 'ddos_mode': mode}, id=identity,
+                          collateral_checked=action in {'static_drop', 'destination_rate_limit'}))
+
+    for kind, values, line in singles:
+        if kind == 'bandwidth':
+            protocol, limit = values; limit = int(limit)
+            variant = {'udp': 'udp_general', 'other': 'other_ip'}.get(protocol, protocol.replace('-', '_'))
+            selector = {'proto': {'not_in': [1, 6, 17]}} if protocol == 'other' else {
+                'proto': {'udp': 17, 'tcp': 6, 'icmp': 1}[protocol.split('-')[0]]}
+            if protocol.endswith('-fragment'): selector['frag'] = 1
+            if protocol == 'udp': selector['dstPort'] = {'not_in': [53, 5060, 443]}
+            unit = 'pps' if protocol == 'icmp' else 'Kbps'
+            bandwidth_mode = take('bandwidth_mode:' + protocol)
+            params = {'native_type': protocol, 'limit': limit, 'unit': unit}
+            if bandwidth_mode: params['bandwidth_mode'] = bandwidth_mode
+            add('destination_rate_limit', variant, line, selector, params, limit, unit)
+        elif kind == 'dns_source':
+            rate = int(values[0])
+            add('dns_source_query_rate_limit', 'query', line, {'proto': 17, 'dstPort': 53, 'dns_query': 1},
+                {'source_query_pps_per_cpu': rate, 'mode': 'on'}, rate, 'pps_per_cpu')
+        elif kind == 'dns_domain':
+            domain, rate = values[0].rstrip('.').lower(), int(values[1])
+            add('dns_exact_domain_query_limit', 'exact_domain', line,
+                {'proto': 17, 'dstPort': 53, 'dns_query': 1, 'dns_qname': domain},
+                {'domain': domain, 'rate_pps_per_cpu': rate}, rate, 'pps_per_cpu_domain')
+        elif kind == 'dns_format':
+            add('dns_check', 'format_check', line, {'dstPort': 53, 'proto': {'in': [6, 17]}},
+                {'checks': ['dns_malformed'], 'alert_pps': int(values[0]), 'alert_rate_pps': int(values[0])})
+        elif kind == 'first':
+            packet_kind, lo, hi = values; lo, hi = int(lo), int(hi)
+            if lo > hi: raise ValueError('首包重传时间上下限反向')
+            variant = 'syn' if packet_kind == 'syn' else 'ack'
+            params = {**thresholds(variant), 'lower_ms': lo, 'upper_ms': hi}
+            if not {'alert_pps', 'alert_kbps'} & params.keys(): raise ValueError('首包检查缺少触发阈值')
+            add('tcp_first_packet_discard', variant, line,
+                {'proto': 6, 'tcp_syn': int(variant == 'syn'), 'tcp_ack': int(variant == 'ack'), 'tcp_rst': 0},
+                params, identity='ack_first_packet' if variant == 'ack' else 'syn_first_packet')
+        elif kind == 'http_slow':
+            content, payload, packets = map(int, values)
+            concurrent = take('http:concurrent')
+            if concurrent is None: raise ValueError('HTTP慢请求检查缺少并发触发阈值')
+            add('http_slow_post_check', 'slow_post', line, {'proto': 6, 'dstPort': 80},
+                {'concurrent_connections': concurrent, 'content_length_bytes': content,
+                 'payload_length_bytes': payload, 'packet_number': packets, 'blacklist': dynamic})
+        elif kind == 'tls':
+            variant, count, interval = values
+            if not take('anti-ddos https-flood ssl-defend') or not take(f'anti-ddos https-flood ssl-defend {variant}-session enable'):
+                raise ValueError('TLS会话检查未启用')
+            concurrent = take('tls:concurrent')
+            if concurrent is None: raise ValueError('TLS会话检查缺少并发触发阈值')
+            add('tls_session_anomaly_check', variant, line, {'proto': 6, 'dstPort': 443},
+                {'concurrent_connections': concurrent, 'illegal_session_num': int(count),
+                 'interval_seconds': int(interval), 'blacklist': dynamic})
+        elif kind == 'blacklist':
+            source, ttl, destination = values
+            if _ipv4(destination, '黑名单目标') != target: raise ValueError('黑名单目标与区域不一致')
+            add('address_list', 'temporary', line, {}, {'entries': [{'match': {
+                'srcIP': _ipv4(source, '黑名单来源'), 'dstIP': target}, 'ttl': int(ttl)}],
+                'list_id': 'native-list:' + source})
+        elif kind == 'unblacklist':
+            source, destination = values
+            if _ipv4(destination, '黑名单目标') != target: raise ValueError('黑名单目标与区域不一致')
+            selector = {'srcIP': _ipv4(source, '黑名单来源'), 'dstIP': target}
+            rules[:] = [rule for rule in rules if not (rule.action == 'address_list' and
+                        rule.variant == 'temporary' and any(entry['match'] == selector
+                        for entry in rule.parameters.get('entries', ())))]
+            add('address_list', 'remove_dynamic', line, {},
+                {'list_id': 'dynamic:' + target, 'remove_entries': [selector], 'generated': True},
+                identity='remove_dynamic_' + source)
+        elif kind == 'connection_rate':
+            number, interval = values
+            add('native_connection_check', 'rate_check', line, {'proto': 6},
+                {'alert_pps': take('connection:alert-rate', 1000),
+                 'connection_num': int(number or 200), 'interval_seconds': int(interval or 5),
+                 'blacklist': True, 'blacklist_ttl': 1200, 'group_by': ['srcIP']})
+        elif kind == 'session_rate':
+            add('connection_limit', 'destination_new_sessions', line, {'proto': 6},
+                {'rate': int(values[0]), 'unit': 'pps', 'group_by': ['dstIP']})
+        elif kind == 'zone_blacklist':
+            network = str(ipaddress.IPv4Network(f'{values[0]}/{values[1] or 32}', strict=False))
+            add('address_list', 'zone_static', line, {}, {'list_id': 'zone-static:' + target + ':' + network,
+                'entries': [{'match': {'srcIP': network, 'dstIP': target}, 'decision': 'drop'}]})
+        elif kind == 'protocol_anomaly':
+            protocol, rate = values
+            selector = ({'any': [{'tcp_syn': 1, 'tcp_fin': 1}, {'tcp_syn': 1, 'tcp_rst': 1}, {'tcp_flags': 0}]}
+                        if protocol == 'tcp-abnormal' else {'udp_malformed': True})
+            proto = 6 if protocol == 'tcp-abnormal' else 17
+            add('protocol_check', protocol, line, {'proto': proto},
+                {'checks': ['tcp_flags' if proto == 6 else 'udp_malformed'], 'alert_pps': int(rate or 1000),
+                 'trigger_match': {'all': [base, {'proto': proto}, selector]}})
+        else:
+            params = {'blacklist': dynamic, 'alert_request_rps': take('http:alert', 4000),
+                      'blacklist_ttl': 1200}
+            if kind == 'http_method':
+                variant = values[0] + '_method'
+                params.update(zip(('illegal_ratio_percent', 'request_number', 'interval_seconds', 'cycle_number'), map(int, values[1:])))
+            elif kind == 'http_frequency':
+                variant = 'high_frequency'
+                params.update(zip(('request_number', 'interval_seconds', 'cycle_number'),
+                                  [int(value or default) for value, default in zip(values, (80, 5, 1))]))
+            elif kind == 'http_resource':
+                variant = 'large_resource'
+                params.update(zip(('resource_size_kb', 'illegal_ratio_percent', 'min_request_number', 'interval_seconds'), map(int, values)))
+            else:
+                variant = 'multi_method'
+                if not take('anti-ddos http-flood illegal-session-check multi-method-check enable'):
+                    raise ValueError('HTTP多消息检查未启用')
+                params.update(zip(('illegal_session_num', 'interval_seconds'), map(int, values)))
+                if 'http:concurrent' in fields:
+                    params['concurrent_connections'] = take('http:concurrent')
+            add('native_http_behavior', variant, line, {'proto': 6, 'dstPort': 80}, params)
+            rules[-1] = replace(rules[-1], match={'proto': 6, 'any': [
+                {'dstIP': target, 'dstPort': 80}, {'srcIP': target, 'srcPort': 80}]})
+    ack_enabled = take('anti-ddos ack-flood session-check enable', False)
+    ack_enabled |= take('anti-ddos ack-flood session-check', False) or 'ack:session_rate' in fields
+    if ack_enabled:
+        params = {**thresholds('ack'), 'enabled': True, 'mode': take('ack_mode', 'loose'),
+                  'observer_id': plan.get('zone', 'ack:' + target), 'blacklist': dynamic}
+        session_rate = take('ack:session_rate')
+        if session_rate is not None: params['alert_pps'] = session_rate
+        if not {'alert_pps', 'alert_kbps'} & params.keys(): params['alert_pps'] = 20000
+        params['start_delay'] = take('ack_start_delay', 3)
+        add('tcp_ack_session_check', 'same_observer_auto', 'anti-ddos ack-flood session-check enable',
+            {'proto': 6, 'tcp_syn': 0, 'tcp_ack': 1, 'tcp_rst': 0}, params)
+    for protocol in ('syn', 'syn-ack'):
+        command = f'anti-ddos {protocol}-flood source-detect'
+        if fields.get(command) or protocol + ':source_mode' in fields:
+            take(command)
+            params = {**thresholds(protocol), 'mode': take(protocol + ':source_mode', 'basic')}
+            if not {'alert_pps', 'alert_kbps'} & params.keys(): params['alert_pps'] = 2000
+            if protocol == 'syn': params['validity'] = 1800
+            add('synack_source_detect' if protocol == 'syn-ack' else 'native_syn_source_auth', 'source_detect', command,
+                {'proto': 6, 'tcp_syn': 1, 'tcp_ack': int(protocol == 'syn-ack'), 'tcp_rst': 0}, params,
+                identity='synack_source_detect' if protocol == 'syn-ack' else '')
+    if {'syn:rate', 'syn:speed'} & (fields.keys() - consumed):
+        add('tcp_syn_rate_defend', 'target_rate_only', commands.get('syn:rate', commands.get('syn:speed')),
+            {'proto': 6, 'tcp_syn': 1, 'tcp_ack': 0}, thresholds('syn'))
+    for group in port_groups:
+        for kind, limit, command in group['limits']:
+            unit = 'pps' if kind == 'packets-threshold' else 'Kbps'
+            add('rate_limit', 'destination_port_source', command,
+                {'dstPort': group['ports'], 'proto': {'in': [6, 17]}},
+                {'rate': limit, 'unit': unit, 'group_by': ['srcIP']},
+                identity=group['name'] + ('.pps' if unit == 'pps' else '.bandwidth'))
+    unused = fields.keys() - consumed
+    if unused: raise ValueError('配置缺少对应处理动作: ' + ', '.join(commands[key] for key in sorted(unused)))
+    return target, rules
 
 
-def _command_patterns(action: dict) -> list[str]:
-    family, variant = action.get('action'), action.get('variant')
-    dynamic = [r'dynamic-blacklist-mode auto', r'anti-ddos dynamic-blacklist action drop']
-    if family == 'destination_rate_limit':
-        kind = {'udp_general': 'udp', 'udp_fragment': 'udp-fragment',
-                'icmp': 'icmp', 'other_ip': 'other'}.get(variant)
-        if kind is not None:
-            return [rf'bandwidth-limit destination-ip type {kind} max-speed [1-9][0-9]*'] + (
-                [r'bandwidth-limit destination-ip type udp mode strict'] if kind == 'udp' else [])
-    if family == 'dns_source_query_rate_limit' and variant == 'query':
-        return [_DNS.pattern]
-    if family == 'tcp_first_packet_discard' and variant in {'syn', 'ack'}:
-        kind = 'syn' if variant == 'syn' else 'tcp'
-        return [rf'anti-ddos {variant}-flood defend alert-rate [0-9]+',
-                rf'anti-ddos {variant}-flood defend alert-speed [0-9]+',
-                rf'anti-ddos first-packet-check {kind} interval lower-limit [0-9]+ upper-limit [0-9]+']
-    if family == 'http_slow_post_check' and variant == 'slow_post':
-        return dynamic + [r'anti-ddos http-flood concurrent-connection alert-number [0-9]+',
-                          r'anti-ddos http-flood slow-attack-check content-length [0-9]+ payload-length [0-9]+ packet-number 10']
-    if family == 'tls_session_anomaly_check' and variant in {'incomplete', 'empty'}:
-        return dynamic + [r'anti-ddos tls-flood concurrent-connection alert-number [0-9]+',
-                          r'anti-ddos https-flood ssl-defend',
-                          rf'anti-ddos https-flood ssl-defend {variant}-session enable',
-                          rf'anti-ddos https-flood ssl-defend {variant}-session illegal-session-num [0-9]+ interval [0-9]+']
-    raise ValueError(f'不支持的组合动作: {family}/{variant}')
+_ALIASES = {'native_ACK_session_check': 'tcp_ack_session_check', 'dns_malformed_packet_check': 'dns_check',
+            'http_post_method_ratio_check': 'native_http_behavior', 'http_other_method_ratio_check': 'native_http_behavior',
+            'http_source_high_request_rate_check': 'native_http_behavior', 'http_large_resource_check': 'native_http_behavior',
+            'http_multiple_message_body_check': 'native_http_behavior'}
 
 
-def _parse_multiple_actions(plan: dict) -> NativePolicy:
-    if plan.get('profile') != 'kt2-knowledge-v1' or 'definition_commands' in plan:
-        raise ValueError('普通多动作计划必须使用 kt2-knowledge-v1；过滤器请使用 sequential steps')
-    target = _ipv4(plan.get('target'), 'plan.target')
-    lines, declared = plan.get('zone_commands'), plan['normalized_actions']
-    if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines) or \
-            lines[:2] != [f'ip address {target} 32', 'ddos-mode detect-clean']:
-        raise ValueError('组合命令的目标或清洗模式无效')
-    if len(declared) > 32 or len(set(lines)) != len(lines):
-        raise ValueError('组合动作最多32项，重复或冲突命令不允许')
-    used = set(lines[:2])
-    actions, ids = [], []
-    for index, item in enumerate(declared):
-        if not isinstance(item, dict):
-            raise ValueError('normalized_actions 的每一项必须是字典')
-        selected = []
-        for pattern in _command_patterns(item):
-            matches = [line for line in lines[2:] if re.fullmatch(pattern, line)]
-            if len(matches) != 1:
-                raise ValueError('组合命令缺失、重复或参数冲突: ' + pattern)
-            selected.append(matches[0])
-        used.update(selected)
-        one = _parse_native_plan({**plan, 'zone_commands': lines[:2] + selected,
-                                  'normalized_actions': [item]})
-        actions.append(one)
-        ids.append(item.get('id', f'action_{index + 1}'))
-    if used != set(lines):
-        raise ValueError('组合中存在未归属的命令: ' + ', '.join(sorted(set(lines) - used)))
-    return _combination(target, actions, ids, 'normalized_actions_order')
+def _global_configuration(plan):
+    """Fold static-list updates and read shared mechanism settings."""
+    entries, remaining, settings = [], [], {}
+    for line in plan.get('global_commands') or []:
+        line = ' '.join(line.split())
+        if m := re.fullmatch(r'(undo )?anti-ddos (blacklist|bypass)-item ip (all|[0-9.]+)(?: ([0-9.]+))?', line):
+            undo, kind, address, mask = m.groups()
+            if address == 'all':
+                if not undo: raise ValueError('all 仅用于撤销名单')
+                entries = [entry for entry in entries if entry['kind'] != kind]
+                continue
+            network = ipaddress.IPv4Network(f'{address}/{mask or 32}', strict=False)
+            selector = {'srcIP': str(network)}
+            entries = [entry for entry in entries if not (entry['kind'] == kind and entry['match'] == selector)]
+            if not undo:
+                entries.append({'match': selector, 'kind': kind, 'decision': 'drop' if kind == 'blacklist' else 'allow',
+                                'exempt': [] if kind == 'blacklist' else ['filter', 'rate', 'tcp', 'application',
+                                    '__list:dynamic:' + str(plan.get('target'))]})
+        elif m := re.fullmatch(r'anti-ddos defend blacklist-timeout ([1-9][0-9]*)(?: protocol (tcp|udp|http|https|dns))?', line):
+            settings['blacklist_ttl:' + (m[2] or 'all')] = int(m[1]) * 60
+        elif m := re.fullmatch(r'anti-ddos ack-flood check-times-setting (.+)', line):
+            tokens = m[1].split()
+            if len(tokens) % 2: raise ValueError('ACK检查次数需要参数和值')
+            for name, value in zip(tokens[::2], tokens[1::2]):
+                if name not in {'retransfer-times', 'fail-times', 'ok-times'}:
+                    raise ValueError('未知ACK检查参数: ' + name)
+                settings[name.replace('-', '_')] = _positive(value, name)
+        elif m := re.fullmatch(r'anti-ddos source-ip detect aging-time ([1-9][0-9]*)', line):
+            settings['source_validity'] = int(m[1])
+        elif line.startswith(('anti-ddos dynamic-blacklist-item ', 'undo anti-ddos dynamic-blacklist-item ')):
+            remaining.append(line)
+        elif line in {'firewall defend icmp-fragment enable', 'undo firewall defend icmp-fragment enable'}:
+            settings['icmp_fragment'] = not line.startswith('undo ')
+        else:
+            raise ValueError('无法解释的全局命令: ' + line)
+    entries.sort(key=lambda entry: ipaddress.IPv4Network(entry['match']['srcIP']).prefixlen)
+    return entries, remaining, settings
 
 
-def _validate_action(policy: NativePolicy) -> None:
-    if policy.parameters:
-        for key, value in policy.parameters.items():
-            if key in {'lower_ms', 'upper_ms', 'alert_pps', 'alert_kbps',
-                       'concurrent_connections', 'illegal_session_num', 'interval_seconds',
-                       'content_length_bytes', 'payload_length_bytes', 'packet_number'}:
-                if type(value) is not int or value < (0 if key == 'lower_ms' else 1):
-                    raise ValueError('动作参数必须是有效整数: ' + key)
-        if 'lower_ms' in policy.parameters and policy.parameters['lower_ms'] > policy.parameters['upper_ms']:
-            raise ValueError('首包重传时间上下限反向')
-
-
-def _check_conflicts(actions: list[NativePolicy]) -> None:
-    seen = set()
-    tls_threshold = None
-    for action in actions:
-        _validate_action(action)
-        key = (action.action, action.variant)
-        if action.action == 'static_drop':
-            # Separate device objects may overlap or even be redundant. Their
-            # identity, not their predicate, must be unique in the action chain.
-            key += (action.command,)
-        if key in seen:
-            raise ValueError('重复或冲突的设备动作: ' + '/'.join(map(str, key)))
-        seen.add(key)
-        if action.action == 'tls_session_anomaly_check':
-            threshold = action.parameters['concurrent_connections']
-            if tls_threshold is not None and tls_threshold != threshold:
-                raise ValueError('同一目标的TLS并发阈值冲突')
-            tls_threshold = threshold
+def _native(plan):
+    from .filters import parse_filters
+    original_global = plan.get('global_commands') or []
+    entries, global_lines, settings = _global_configuration(plan)
+    plan = {**plan, 'zone_commands': [*plan.get('zone_commands', []), *global_lines], 'global_commands': []}
+    filter_order = None
+    if 'definition_commands' in plan or 'filter_definitions' in plan:
+        filtered = parse_filters(plan)
+        target, rules = filtered.target, list(filtered.actions)
+        filter_order = filtered.order_source
+    elif plan.get('zone_commands'):
+        target, rules = _command_rules(plan)
+    else:
+        target, rules = _ipv4(plan.get('target'), 'plan.target'), []
+    declared = plan.get('normalized_actions')
+    if declared is not None:
+        remaining, ordered = list(rules), []
+        for item in declared:
+            family = _ALIASES.get(item['action'], item['action'])
+            candidates = [rule for rule in remaining if rule.action == family and
+                          (rule.variant == item.get('variant', '') or family in {'tcp_ack_session_check', 'dns_check'})]
+            if len(candidates) > 1:
+                candidates = [rule for rule in candidates if all(rule.parameters.get(key) == value
+                              for key, value in item.get('parameters', {}).items())]
+            if len(candidates) != 1: raise ValueError('动作声明与实际命令不一致: ' + item['action'])
+            rule = candidates[0]
+            if any(rule.parameters.get(key) != value for key, value in item.get('parameters', {}).items()):
+                raise ValueError('动作参数与实际命令不一致: ' + item['action'])
+            remaining.remove(rule)
+            ordered.append(replace(rule, id=item.get('id', '')))
+        if remaining: raise ValueError('normalized_actions 遗漏实际配置动作')
+        rules = ordered
+    for index, rule in enumerate(rules):
+        protocol = ('http' if rule.action in {'native_http_behavior', 'http_slow_post_check'} else
+                    'https' if rule.action == 'tls_session_anomaly_check' else 'tcp')
+        shared = {key: value for key, value in settings.items() if key in {'retransfer_times', 'fail_times', 'ok_times'}}
+        ttl = settings.get('blacklist_ttl:' + protocol, settings.get('blacklist_ttl:all'))
+        if ttl is not None: shared['blacklist_ttl'] = ttl
+        if rule.action in {'native_syn_source_auth', 'tcp_ack_session_check'}:
+            shared['validity'] = settings.get('source_validity', rule.parameters.get('validity', 1800))
+        rules[index] = replace(rule, parameters={**rule.parameters, **shared})
+    if settings.get('icmp_fragment'):
+        rules.append(Rule(target, 'drop', 'icmp_fragment', 'firewall defend icmp-fragment enable',
+                          match={'proto': 1, 'frag': 1}, id='icmp_fragments'))
+    if entries:
+        for entry in entries:
+            if entry['decision'] == 'allow':
+                entry['exempt'] = ['filter', 'rate', 'tcp', 'application', '__list:dynamic:' + target]
+        rules.insert(0, Rule(target, 'address_list', 'static', 'anti-ddos blacklist/bypass-item',
+                            parameters={'list_id': 'native-static', 'entries': entries}, id='global_static',
+                            priority=0, module='lists'))
+    if not rules:
+        if plan.get('global_commands') == [] and any(line.startswith('undo ') for line in original_global):
+            return Policy(target, (), 'configured_priority_and_default_order')
+        raise ValueError('配置没有可执行动作')
+    identities = [rule.id or f'action_{i + 1}' for i, rule in enumerate(rules)]
+    if len(rules) == 1 and not entries and not filter_order and not (declared and declared[0].get('id')):
+        identities = ['action_1']
+    policy = _combination(target, rules, identities, 'configured_priority_and_default_order' if entries else
+                          filter_order if filter_order else
+                          'normalized_actions_order' if declared and len(rules) > 1 else
+                          'single_action' if len(rules) == 1 else 'configured_priority_and_default_order')
+    execution = plan.get('execution', {})
+    application_actions = {'native_http_behavior', 'http_slow_post_check', 'tls_session_anomaly_check',
+                           'dns_check', 'dns_source_query_rate_limit', 'dns_exact_domain_query_limit'}
+    observers = execution.get('observation_points', {})
+    policy = replace(policy, actions=tuple(
+        replace(rule, observe_at=observers.get(rule.id, observers.get('application', 'before:application')),
+                state_scope='native-application:' + target,
+                parameters={**rule.parameters, 'trigger_observe_at': 'local'})
+        if rule.action in application_actions else rule for rule in policy.actions), events=tuple(plan.get('events', ())))
+    if execution:
+        priorities = execution.get('priorities', {})
+        policy = replace(policy, actions=tuple(replace(rule, priority=priorities.get(rule.id)) for rule in policy.actions),
+                         order_source='configured_priority_and_default_order', stages=tuple(execution.get('stages', ())),
+                         priority_direction=execution.get('priority_direction', 'ascending'))
+    return policy
 
 
 def _combination(target, actions, ids, order_source):
-    if not actions or len(actions) > 32 or len(ids) != len(actions) or any(not isinstance(i, str) or
-            re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', i) is None for i in ids) or len(set(ids)) != len(ids):
-        raise ValueError('需要1至32个动作，动作ID必须有效且唯一')
-    if any(action.target != target for action in actions):
-        raise ValueError('组合动作必须属于同一目标IP')
-    _check_conflicts(actions)
-    return NativePolicy(target, 'sequential_combination', 'ordered', 'ordered native actions',
-                        {'dstIP': target}, actions=tuple(actions), action_ids=tuple(ids),
-                        order_source=order_source)
+    if not actions or len(ids) != len(actions) or len(set(ids)) != len(ids):
+        raise ValueError('动作需要非空且ID唯一')
+    if any(action.target != target for action in actions): raise ValueError('组合动作必须属于同一目标IP')
+    seen, tls_threshold = set(), None
+    for rule in actions:
+        key = (rule.action, rule.variant, rule.command if rule.action in {'static_drop', 'address_list'} else '')
+        if rule.action == 'dns_exact_domain_query_limit': key += (rule.parameters['domain'],)
+        if rule.action == 'rate_limit' and rule.variant == 'destination_port_source': key += (rule.id,)
+        if key in seen: raise ValueError('重复或冲突的设备动作: ' + rule.action)
+        seen.add(key)
+        if rule.action == 'tls_session_anomaly_check':
+            threshold = rule.parameters['concurrent_connections']
+            if tls_threshold is not None and tls_threshold != threshold: raise ValueError('同一目标的TLS并发阈值冲突')
+            tls_threshold = threshold
+    return Policy(target, tuple(replace(rule, id=identity) for rule, identity in zip(actions, ids)), order_source)
 
 
-def parse_plan(plan: dict) -> NativePolicy:
-    """Parse existing dialects or an explicitly ordered list of existing native plans.
-
-    Order describes the offline model, never a claim about device module order.
-    """
-    if not isinstance(plan, dict):
-        raise ValueError('plan 必须是字典')
+def parse_plan(plan):
+    if not isinstance(plan, dict): raise ValueError('plan 必须是字典')
+    if plan.get('schema_version') == 'state-match-action-1':
+        from .model import parse_model_plan
+        return parse_model_plan(plan)
     if plan.get('schema_version') == 'kt2-sequential-plan-1':
-        if set(plan) - {'schema_version', 'target', 'steps'}:
-            raise ValueError('顺序组合计划包含未解释的字段')
-        steps = plan.get('steps')
-        if not isinstance(steps, list) or not 1 <= len(steps) <= 32:
-            raise ValueError('steps 必须包含1至32项')
-        actions, ids = [], []
-        for step in steps:
-            if not isinstance(step, dict) or set(step) != {'id', 'plan'} or \
-                    not isinstance(step['id'], str) or not isinstance(step['plan'], dict):
-                raise ValueError('每个step必须包含id和原生plan')
-            if step['plan'].get('schema_version') == 'kt2-sequential-plan-1':
-                raise ValueError('不支持嵌套steps；请展平组合')
+        actions, ids, events = [], [], []
+        for step in plan['steps']:
             child = parse_plan(step['plan'])
-            actions.extend(child.actions)
-            ids.extend([step['id']] if len(child.actions) == 1 else
-                       [step['id'] + '.' + name for name in child.action_ids])
-        target = _ipv4(plan.get('target', actions[0].target), '组合目标')
-        return _combination(target, actions, ids, 'steps_order')
-    policy = _parse_native_plan(plan)
-    if policy.actions:
-        return policy
-    if policy.components:
-        actions = [NativePolicy(policy.target, c.action, c.variant, c.command, c.match,
-                                parameters=c.parameters) for c in policy.components]
-        ids = [c.name for c in policy.components]
-        order = 'legacy_components_order'
-    elif policy.rules:
-        variant = 'filter' if policy.action == 'static_filter' else 'fragment'
-        actions = [NativePolicy(policy.target, 'static_drop', variant, rule.name, rule.match,
-                                parameters={'alert_pps': policy.parameters['alert_pps']})
-                   for rule in sorted(policy.rules, key=lambda rule: rule.preference)]
-        ids = [rule.command for rule in actions]
-        order = 'filter_preference_ascending'
-    else:
-        _validate_action(policy)
-        actions, ids, order = [policy], ['action_1'], 'single_action'
-    _check_conflicts(actions)
-    return replace(policy, actions=tuple(actions), action_ids=tuple(ids), order_source=order)
+            child_ids = [step['id']] if len(child.actions) == 1 else [step['id'] + '.' + name for name in child.action_ids]
+            ids.extend(child_ids)
+            renamed = dict(zip(child.action_ids, child_ids))
+            points = {prefix + old: prefix + new for old, new in renamed.items() for prefix in ('before:', 'after:')}
+            for rule in child.actions:
+                params = dict(rule.parameters)
+                if 'trigger_observe_at' in params:
+                    params['trigger_observe_at'] = points.get(params['trigger_observe_at'], params['trigger_observe_at'])
+                if 'exempt' in params:
+                    params['exempt'] = [renamed.get(name, name) for name in params['exempt']]
+                actions.append(replace(rule, observe_at=points.get(rule.observe_at, rule.observe_at), parameters=params))
+            events.extend({**event, 'rule': renamed.get(event['rule'], event['rule'])} for event in child.events)
+        if not actions: raise ValueError('steps 不能为空')
+        policy = _combination(_ipv4(plan.get('target', actions[0].target), '组合目标'), actions, ids, 'steps_order')
+        return replace(policy, events=tuple(events))
+    return _native(plan)

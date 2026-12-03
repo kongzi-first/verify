@@ -22,8 +22,8 @@ def observe(method, *, started=None, at=None, loader_ms=0.):
         try:
             result = method(self, arguments, ctx)
             if result.get('review_ref'):
-                from harness_learning_v1.artifacts import write_once
-                # Telemetry is separate from reproducible, authenticated review content.
+                from .artifacts import write_once
+                # Telemetry is separate from review content.
                 path = ctx.artifact_root/'observation-timing.json'
                 if not path.exists():
                     write_once(path, {'review_ref': result['review_ref'], 'started_at_unix': wall,

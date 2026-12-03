@@ -5,39 +5,51 @@ An orphan ACK cannot create a generation. All timestamps use the capture clock.
 """
 from collections import defaultdict
 from copy import deepcopy
-import hashlib
 import math
 
 MASK = 0xffffffff
-SCHEMA = 'observed-tcp-generations-1'
+SCHEMA = 'observed-tcp-generations-2'
 
 
 def delta(value, origin):
     return (value-origin) & MASK
 
 
-class SessionTracker:
-    def __init__(self, target, state=None):
+class ConnectionState:
+    def __init__(self, target, state=None, *, idle_timeout=None):
         self.target = target
+        self.idle_timeout = idle_timeout
         self.groups = defaultdict(list)
         self.watermark = None
         self.issues = []
+        self.latest = {'established': False}
         if state is not None:
             if state.get('schema') != SCHEMA or state.get('target') != target:
                 raise ValueError('TCP observer state schema/target differs')
             self.watermark = state['watermark_unix']
             self.issues = list(state['issues'])
-            if not isinstance(state['groups'], list) or len(state['groups']) > 20000:
-                raise ValueError('TCP observer generation budget exceeded')
+            if not isinstance(state['groups'], list):
+                raise ValueError('TCP observer groups must be a list')
             for row in state['groups']:
                 key = tuple(row['tuple'])
-                if len(key) != 4 or key[2] != target or key in self.groups or len(row['generations']) > 64:
+                if len(key) != 4 or key[2] != target or key in self.groups:
                     raise ValueError('Invalid or repeated TCP generation tuple')
                 self.groups[key] = deepcopy(row['generations'])
                 for g in self.groups[key]:
                     if g['syn_at'] > self.watermark or any(v is not None and v > self.watermark
                             for v in (g['synack_at'], g['established_at'], g['closed_at'])):
                         raise ValueError('TCP initial state contains future events')
+
+    def advance(self, stamp):
+        if self.idle_timeout is not None:
+            for key, group in list(self.groups.items()):
+                for generation in group:
+                    last = generation.get('last_at', generation['syn_at'])
+                    if generation['closed_at'] is None and stamp - last >= self.idle_timeout:
+                        generation['closed_at'] = last + self.idle_timeout
+                group[:] = [generation for generation in group if generation['closed_at'] is None or
+                            stamp - generation['closed_at'] < self.idle_timeout]
+                if not group: del self.groups[key]
 
     def snapshot(self, watermark=None):
         if watermark is not None and self.watermark is not None and watermark < self.watermark:
@@ -63,13 +75,19 @@ class SessionTracker:
         return True
 
     def feed(self, row):
+        self.latest = self._feed(row)
+        return self.latest
+
+    def _feed(self, row):
         stamp = row.get('ts_unix', row['ts'])
         if not math.isfinite(stamp) or self.watermark is not None and stamp < self.watermark:
             raise ValueError('TCP observation timestamps must be chronological')
         self.watermark = stamp
         if row.get('proto') != 6 or self.target not in (row.get('srcIP'), row.get('dstIP')):
             return {'established': False, 'reason': 'outside_host_TCP'}
-        if row.get('frag') or not all(k in row for k in ('tcp_seq','tcp_ack_number','tcp_flags','srcPort','dstPort')):
+        if row.get('frag') and not row.get('reassembled_datagram'):
+            return {'established': False, 'reason': 'awaiting_fragment_reassembly'}
+        if not all(k in row for k in ('tcp_seq','tcp_ack_number','tcp_flags','srcPort','dstPort')):
             self._problem('incomplete_TCP_header');return {'established':False,'reason':'incomplete_TCP_header'}
         inbound = row['dstIP'] == self.target; direction = 0 if inbound else 1
         key = ((row['srcIP'],row['srcPort'],row['dstIP'],row['dstPort']) if inbound else
@@ -77,14 +95,12 @@ class SessionTracker:
         flags = row['tcp_flags'];syn,ack,rst,fin = (bool(flags & bit) for bit in (2,16,4,1))
         group = self.groups.get(key, []);g = None;late = False
         sig = [direction,row['tcp_seq'],row['tcp_ack_number'],flags,
-               hashlib.sha256(row.get('payload',b'')).hexdigest()]
+               row.get('payload',b'').hex()]
         if inbound and syn and not ack:
             possible = [v for v in group if v['closed_at'] is None and v['origins'][0] == row['tcp_seq']]
             if len(possible) == 1:g = possible[0]
             elif possible:self._problem('ambiguous_initial_SYN')
             else:
-                if len(group) >= 64 or sum(len(v) for v in self.groups.values()) >= 20000:
-                    raise ValueError('TCP generation budget exceeded')
                 g = {'origins':[row['tcp_seq'],None],'ends':[1,0],'syn_at':stamp,
                      'synack_at':None,'established_at':None,'closed_at':None,
                      'fin_ends':[None,None],'fin_acked':[False,False],'recent_signatures':[]}
@@ -110,6 +126,7 @@ class SessionTracker:
                 if len(old) == 1:g = old[0];late = True
         established_before = g is not None and g['established_at'] is not None
         if g is not None and not late:
+            g['last_at'] = stamp
             if inbound and ack and not syn and g['synack_at'] is not None and g['established_at'] is None and \
                     row['tcp_seq'] == ((g['origins'][0]+1)&MASK) and \
                     row['tcp_ack_number'] == ((g['origins'][1]+1)&MASK):

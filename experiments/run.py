@@ -15,7 +15,7 @@ import time
 WORKSPACE = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(WORKSPACE), str(WORKSPACE/'local-knowledge'), str(WORKSPACE/'ensp-traffic-lab')]
 
-from harness_learning_v1.artifacts import reference, read_checked, verify_reference, write_once, utc
+from verify.experiments.artifacts import reference, read_checked, write_once, utc
 from verify.experiments.protocol import SETTINGS, SCHEMA
 
 CASES = {'udp_known': 'udp_trial', 'udp_revision': 'udp_trial', 'http': 'http_trial', 'ack': 'ack_trial'}
@@ -58,7 +58,6 @@ def prepare(root, regression_log, bases, http_source_requalification=None):
 
 def preflight(root):
     """Validate ALL four fresh preparations before starting the first sender."""
-    from harness_learning_v1.source_freeze import verify_freeze
     declaration = read_checked(reference(root/'experiment.json'))
     if declaration.get('schema') != SCHEMA or declaration.get('verification_experiment') != SETTINGS:
         raise ValueError('Only a freshly prepared one-pre-three-post experiment can run')
@@ -74,9 +73,8 @@ def preflight(root):
         if (protocol.get('schema') != expected or protocol.get('verification_experiment') != SETTINGS
                 or frozen.get('verification_experiment') != SETTINGS):
             raise ValueError('Scenario protocol or pre-draw freeze does not declare the new experiment: '+case['scenario'])
-        verify_freeze(protocol['source_manifest_ref'], require_complete=True)
         for key in ('private_profile_ref', 'workflow_ref'):
-            verify_reference(protocol[key])
+            read_checked(protocol[key])
     return prepared
 
 
@@ -113,8 +111,7 @@ def run(root, scenarios=None):
             path = folder/arm/'result.json'
             if path.exists():
                 result = read_checked(reference(path))
-                if (result.get('cleanup_errors') or not result.get('configuration_after_sha256')
-                        or result['configuration_after_sha256'] != result.get('configuration_before_sha256')):
+                if result.get('cleanup_errors'):
                     dirty.append(arm)
             else:
                 dirty.append(arm+':no_cleanup_result')

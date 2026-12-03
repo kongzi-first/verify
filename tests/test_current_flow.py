@@ -39,7 +39,8 @@ def test_current_review_seals_only_current_window_and_original_labels(tmp_path, 
     again = prepare_inputs(changed, tmp_path/'other-window')
     assert again['A'] == inputs['A'] and again['B'] == inputs['B']
     assert again['suspicious'] == inputs['suspicious']
-    assert again['window']['attack_detection']['evidence']['source_capture']['sha256'] == evidence['sha256']
+    assert again['window']['capture']['packet_count'] == evidence['packet_count']
+    assert again['window']['attack_detection']['evidence']['source_capture']['size_bytes'] == evidence['size_bytes']
 
 
 @pytest.mark.parametrize('kind', ['udp', 'http'])
@@ -56,17 +57,15 @@ def test_current_deterministic_binding_passes_without_verifier_packet_read(tmp_p
     assert report['schema_version'] == 'kt2-predeploy-verification-2'
 
 
-def test_unmodeled_ack_keeps_concrete_report_and_blocks_activation(tmp_path):
+def test_zero_history_ack_reports_effect_and_blocks_missed_targets(tmp_path):
     binding = binding_for(tmp_path/'upstream', 'ack')
     with pytest.raises(ValueError, match='Predeployment verification did not pass'):
         verify_current_binding(binding, tmp_path/'predeploy')
     report = json.loads((tmp_path/'predeploy/verification.json').read_text())
     assert not report['verification']['passed']
-    assert report['verification']['effect']['status'] == 'unknown'
-    assert report['verification']['effect']['findings'][0]['code'] == 'NATIVE_ACK_SESSION_EFFECT_UNMODELED'
-    diagnostic = json.loads((tmp_path/'predeploy/predeployment-diagnostic.json').read_text())
-    assert diagnostic['predeployment_failure_locus'] == 'predeployment_effect_unmodeled'
-    assert not diagnostic['strategy_negative_memory_admissible']
+    assert report['verification']['effect']['status'] == 'fail'
+    assert report['verification']['effect']['findings'][0]['code'] == 'EFFECT_TARGET_MISSED'
+    assert report['verification']['effect']['model_reduction'] == 0.
 
 
 def test_worker_never_constructs_native_executor_after_failed_verification(tmp_path):

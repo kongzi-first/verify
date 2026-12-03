@@ -2,14 +2,13 @@
 from __future__ import annotations
 
 import time
-from dataclasses import replace
 import dpkt
 
 from .effect.evaluation import _check_loaded
-from .inputs.traffic import load_traffic, validate_window
-from .inputs.cohorts import attacks as attack_cohorts, business as business_cohorts
+from .inputs.traffic import load_traffic
+from .inputs.window import prepare_context
 from .rules.native import parse_plan
-from .rules.check import _range, _finding
+from .rules.check import _range, _finding, is_static
 
 
 def _skipped(reason: str) -> dict:
@@ -20,36 +19,24 @@ def _verify(plan: dict, context: dict, timing_ms: dict | None = None) -> dict:
     """Check deterministic ranges, then replay statistical/stateful actions on W."""
     started = time.perf_counter()
     try:
-        validate_window(context)
+        context, capture, markers = prepare_context(context)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, dpkt.UnpackError) as exc:
         return {'passed': False, 'range': _skipped('上游窗口输入无效'),
                 'effect': {'status': 'fail', 'summary': '上游窗口输入无效',
                            'findings': [{'code': 'WINDOW_INPUT_INVALID', 'evidence': str(exc)}]}}
     try:
         parse_started = time.perf_counter()
-        if not isinstance(context, dict):
-            raise ValueError('context 必须是字典')
         policy = parse_plan(plan)
         if policy.target != context['window']['victim_ip']:
             raise ValueError('策略目标与上游窗口目标不一致')
-        attack_cohorts(context)
-        business_cohorts(context)
         if timing_ms is not None:
             timing_ms["parse_plan"] = round((time.perf_counter() - parse_started) * 1000, 3)
         range_started = time.perf_counter()
-        deterministic = [(identity, action) for identity, action in zip(policy.action_ids, policy.actions)
-                         if action.action in {'static_drop', 'udp_payload_filter',
-                                              'ip_fragment_dual_filter', 'icmp_fragment_dual_filter'}
-                         and (action.parameters or {}).get('alert_pps', 1) == 1]
-        needs_effect = len(deterministic) != len(policy.actions)
-        if deterministic:
-            subset = replace(policy, action='sequential_combination', rules=(), components=(),
-                             actions=tuple(action for _, action in deterministic),
-                             action_ids=tuple(identity for identity, _ in deterministic),
-                             collateral_checked=True)
-            range_result = _range(subset, context, timing_ms)
+        needs_effect = not is_static(policy) or bool(policy.events)
+        if not needs_effect:
+            range_result = _range(policy, context, timing_ms)
         else:
-            range_result = _skipped('统计性策略的效果在第三级逐包验证')
+            range_result = _skipped('组合策略由统一执行模型计算整体效果')
         if timing_ms is not None:
             timing_ms["range"] = round((time.perf_counter() - range_started) * 1000, 3)
     except (ValueError, KeyError, RuntimeError, TypeError, AttributeError) as exc:
@@ -72,7 +59,7 @@ def _verify(plan: dict, context: dict, timing_ms: dict | None = None) -> dict:
     effect_started = time.perf_counter()
     traffic = None
     try:
-        traffic = load_traffic(context)
+        traffic = load_traffic(context, capture=capture, markers=markers)
         if timing_ms is not None:
             timing_ms['effect_read_pcap'] = round((time.perf_counter() - effect_started) * 1000, 3)
         effect_result = _check_loaded(policy, context, traffic, timing_ms)

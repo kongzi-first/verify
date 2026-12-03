@@ -6,8 +6,8 @@ import ipaddress
 import time
 
 from ..vendor.ndd import AntiDDPolicyModeler as NDDModeler
-from ..vendor.mcp import AntiDDPolicyModeler as MCPModeler
 from .fields import TCP_BITS, normalize_match
+from .model import Rule
 
 
 _PAYLOAD_CLASS_NAMES = {0: "none", 1: "a64"}
@@ -53,96 +53,115 @@ def _witness(values: dict, fields: set[str], dns_names: dict[int, str] | None = 
     return result
 
 
-def compare_spaces(policy, attack: dict | list[dict] | None, business: list[dict],
-                   timing_ms: dict | None = None) -> dict:
-    """Compare both engines; return only findings useful to the caller."""
-    rule_matches = [rule.match for rule in policy.rules] if policy.rules else [policy.match]
-    attack_matches = attack if isinstance(attack, list) else ([attack] if attack else [])
-    matches = [normalize_match(match) for match in
-               [*rule_matches, *attack_matches, *(row["match"] for row in business)]]
-    fields = set().union(*(match.keys() for match in matches))
-    extra_fields = _extra_fields(matches)
-    named_domains = sorted({match['dns_qname'] for match in matches if 'dns_qname' in match})
-    if any(not isinstance(name, str) or not name for name in named_domains) or len(named_domains) >= 65535:
-        raise ValueError('DNS 名称范围需要可枚举的精确字符串')
-    name_ids = {name: index + 1 for index, name in enumerate(named_domains)}
+def symbolic_supported(selector):
+    known = {'srcIP', 'dstIP', 'srcPort', 'dstPort', 'proto', 'frag', 'dns_query',
+             'ip_len', 'payload_class', 'fragment_position', 'dns_qname', *TCP_BITS}
+    if isinstance(selector, list):
+        return all(symbolic_supported(part) for part in selector)
+    if not isinstance(selector, dict): return False
+    return all((all(symbolic_supported(part) for part in value) if key in {'any', 'all'} else
+                symbolic_supported(value) if key == 'not' else key in known)
+               for key, value in selector.items())
+
+
+def _expression(selector, leaves):
+    if isinstance(selector, list):
+        return 'or', [_expression(part, leaves) for part in selector]
+    fields = {key: value for key, value in selector.items() if key not in {'any', 'all', 'not'}}
+    parts = []
+    if fields or not selector:
+        parts.append(('leaf', len(leaves)))
+        leaves.append(normalize_match(fields))
+    for name, operation in (('any', 'or'), ('all', 'and')):
+        if name in selector:
+            parts.append((operation, [_expression(part, leaves) for part in selector[name]]))
+    if 'not' in selector: parts.append(('not', _expression(selector['not'], leaves)))
+    return 'and', parts
+
+
+def _address_predicate(value):
+    if isinstance(value, dict):
+        return {key: ([_address_predicate(part) for part in item] if key in {'all', 'in', 'not_in'}
+                      else [int(ipaddress.IPv4Address(part)) for part in item] if key == 'range'
+                      else int(ipaddress.IPv4Address(item)) if key in {'lt', 'le', 'gt', 'ge'}
+                      else _address_predicate(item)) for key, item in value.items()}
+    return value
+
+
+def compare_spaces(policy, attack, business, timing_ms=None, *, backend='ndd'):
+    """Compare unified rule scopes with one selected engine (NDD by default)."""
+    rules = (policy,) if isinstance(policy, Rule) else policy.actions
+    leaves = []
+    rule_exprs = [_expression(rule.match, leaves) for rule in rules]
+    attack_expr = _expression(attack, leaves) if attack else None
+    business_exprs = [_expression(item['match'], leaves) for item in business]
+    fields = set().union(*(leaf.keys() for leaf in leaves))
+    extra_fields = _extra_fields(leaves)
+    domains = sorted({leaf['dns_qname'] for leaf in leaves if 'dns_qname' in leaf})
+    if any(not isinstance(name, str) for name in domains):
+        raise ValueError('符号DNS匹配当前只支持精确域名')
+    name_ids = {name: index + 1 for index, name in enumerate(domains)}
     id_names = {value: key for key, value in name_ids.items()}
-    symbolic_matches = [{**match, **({'dns_qname': name_ids[match['dns_qname']]}
-                                  if 'dns_qname' in match else {})} for match in matches]
-    # Restrict the synthetic position field to physically coherent packets.
+    matches = [{key: name_ids[value] if key == 'dns_qname' else
+                _address_predicate(value) if key in {'srcIP', 'dstIP'} else value
+                for key, value in leaf.items()} for leaf in leaves]
     valid_positions = ([{'frag': 0, 'fragment_position': 0}] +
                        [{'frag': 1, 'fragment_position': value} for value in (1, 2, 3)]
-                       if 'fragment_position' in extra_fields else [])
-    outcomes = []
-    for backend in ("ndd", "mcp"):
-        started = time.perf_counter()
-        modeler = (NDDModeler if backend == "ndd" else MCPModeler)(extra_fields=extra_fields)
-        if backend == "ndd":
-            mgr = modeler.mgr
-            all_roots = [modeler.match_ndd(match) for match in [*symbolic_matches, *valid_positions]]
-            intersect = lambda x, y: mgr.apply("and", x, y)
-            union = lambda x, y: mgr.apply("or", x, y)
-            diff = lambda x, y: mgr.apply("diff", x, y)
-            empty = lambda x: mgr.bdd.is_zero(mgr.to_bdd(x))
-            witness = modeler.witness_packet
-        else:
-            labels = [modeler.register_match(match) for match in [*symbolic_matches, *valid_positions]]
-            mgr = modeler.mcp
-            mgr.partition()
-            all_roots = [mgr.encode_match(label) for label in labels]
-            intersect, union, diff, empty, witness = (
-                mgr.and_, mgr.or_, mgr.diff, mgr.is_zero, mgr.witness)
-        roots = all_roots[:len(matches)]
-        if valid_positions:
-            valid_root = all_roots[len(matches)]
-            for root in all_roots[len(matches) + 1:]:
-                valid_root = union(valid_root, root)
-            roots = [intersect(root, valid_root) for root in roots]
-        rule_roots = roots[:len(rule_matches)]
-        policy_root = rule_roots[0]
-        for root in rule_roots[1:]:
-            policy_root = union(policy_root, root)
-        cursor = len(rule_matches)
-        attack_root = roots[cursor] if attack_matches else None
-        for root in roots[cursor + 1:cursor + len(attack_matches)]:
-            attack_root = union(attack_root, root)
-        cursor += len(attack_matches)
-        business_roots = roots[cursor:]
+                       if 'fragment_position' in fields else [])
+    started = time.perf_counter()
+    if backend == 'ndd':
+        modeler = NDDModeler(extra_fields=extra_fields)
+        mgr = modeler.mgr
+        roots = [modeler.match_ndd(match) for match in [*matches, {}, *valid_positions]]
+        intersect = lambda a, b: mgr.apply('and', a, b)
+        union = lambda a, b: mgr.apply('or', a, b)
+        diff = lambda a, b: mgr.apply('diff', a, b)
+        empty = lambda root: mgr.bdd.is_zero(mgr.to_bdd(root))
+        witness = modeler.witness_packet
+    elif backend == 'mcp':
+        from ..vendor.mcp import AntiDDPolicyModeler as MCPModeler
+        modeler = MCPModeler(extra_fields=extra_fields)
+        labels = [modeler.register_match(match) for match in [*matches, {}, *valid_positions]]
+        mgr = modeler.mcp
+        mgr.partition()
+        roots = [mgr.encode_match(label) for label in labels]
+        intersect, union, diff, empty, witness = mgr.and_, mgr.or_, mgr.diff, mgr.is_zero, mgr.witness
+    else:
+        raise ValueError('符号计算后端必须为ndd或mcp')
+    universe = roots[len(matches)]
+    zero = diff(universe, universe)
 
-        def check(root):
-            return None if empty(root) else _witness(witness(root), fields, id_names)
+    def reduce_roots(values, operation, identity):
+        result = identity
+        for value in values: result = operation(result, value)
+        return result
 
-        attack_outside = check(diff(attack_root, policy_root)) if attack_root is not None else None
-        attack_inside = check(intersect(attack_root, policy_root)) if attack_root is not None else None
-        overlaps = []
-        for row, root in zip(business, business_roots):
-            overlaps.append({"service": row["name"],
-                             "overlap": check(intersect(root, policy_root))})
-        rule_details = []
-        if policy.rules:
-            for rule, root in zip(policy.rules, rule_roots):
-                rule_details.append({
-                    'name': rule.name,
-                    'preference': rule.preference,
-                    'attack_inside': check(intersect(attack_root, root)) if attack_root is not None else None,
-                    'business_overlap': [
-                        {'service': row['name'], 'overlap': check(intersect(service, root))}
-                        for row, service in zip(business, business_roots)],
-                })
-        outcomes.append({"attack_outside": attack_outside,
-                         "attack_inside": attack_inside,
-                         "business_overlap": overlaps,
-                         "rules": rule_details})
-        if timing_ms is not None:
-            timing_ms[backend] = round((time.perf_counter() - started) * 1000, 3)
-    first, second = outcomes
-    def shape(result):
-        return (result["attack_outside"] is not None,
-                result["attack_inside"] is not None,
-                tuple(item["overlap"] is not None for item in result["business_overlap"]),
-                tuple(item['attack_inside'] is not None for item in result['rules']),
-                tuple(tuple(overlap['overlap'] is not None for overlap in item['business_overlap'])
-                      for item in result['rules']))
-    if shape(first) != shape(second):
-        raise RuntimeError("NDD 与 MCP 对范围是否为空得出不同结果")
-    return first
+    def compile_expr(expression):
+        operation, value = expression
+        if operation == 'leaf': return roots[value]
+        if operation == 'not': return diff(universe, compile_expr(value))
+        return reduce_roots((compile_expr(part) for part in value),
+                            intersect if operation == 'and' else union,
+                            universe if operation == 'and' else zero)
+
+    valid = reduce_roots(roots[len(matches) + 1:], union, zero) if valid_positions else universe
+    rule_roots = [intersect(compile_expr(expr), valid) for expr in rule_exprs]
+    policy_root = reduce_roots(rule_roots, union, zero)
+    attack_root = intersect(compile_expr(attack_expr), valid) if attack_expr else None
+    business_roots = [intersect(compile_expr(expr), valid) for expr in business_exprs]
+
+    def check(root):
+        return None if empty(root) else _witness(witness(root), fields, id_names)
+
+    result = {
+        'attack_outside': check(diff(attack_root, policy_root)) if attack_root is not None else None,
+        'attack_inside': check(intersect(attack_root, policy_root)) if attack_root is not None else None,
+        'business_overlap': [{'service': item['name'], 'overlap': check(intersect(root, policy_root))}
+                             for item, root in zip(business, business_roots)],
+        'rules': [{'name': rule.id, 'preference': rule.priority,
+                   'attack_inside': check(intersect(attack_root, root)) if attack_root is not None else None,
+                   'business_overlap': [{'service': item['name'], 'overlap': check(intersect(other, root))}
+                                        for item, other in zip(business, business_roots)]}
+                  for rule, root in zip(rules, rule_roots)]}
+    if timing_ms is not None: timing_ms[backend] = round((time.perf_counter() - started) * 1000, 3)
+    return result

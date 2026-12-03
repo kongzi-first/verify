@@ -26,7 +26,8 @@ def test_deterministic_pipeline_uses_explicit_a_b_without_opening_pcap(tmp_path)
     plan = filters(('block', 'udp', [f'source-ip ip {ATTACK} 32', 'destination-port equal 18082'], 1))
     # Leave the upstream record intact; any packet open would now fail.
     path.unlink()
-    with patch('verify.pipeline.load_traffic', side_effect=AssertionError('must not load packets')):
+    with patch('verify.pipeline.load_traffic', side_effect=AssertionError('must not load packets')), \
+         patch('verify.vendor.mcp.AntiDDPolicyModeler', side_effect=AssertionError('online path uses NDD')):
         report = verify_plan(plan, **inputs)['verification']
     assert report['passed'], report
     assert report['range']['status'] == 'pass'
@@ -141,5 +142,5 @@ def test_tls_effect_keeps_reverse_packets_and_uses_marked_session(tmp_path):
                'business': [{'name': 'icmp', 'match': {'srcIP': LEGAL}, 'max_loss': 0}]}
     report = _verify(tls(concurrent=1), context)
     assert report['effect']['status'] == 'pass', report
-    assert report['effect']['session_model']['observed_syn_flows'] == 1
+    assert any(state['kind'] == 'application' for state in report['effect']['execution']['states'])
     assert report['effect']['execution']['input_packets'] == len(rows)

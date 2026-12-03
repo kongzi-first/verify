@@ -1,9 +1,11 @@
 """The DNS domain action must keep same-source lawful QNAMEs distinct."""
 import socket
+from unittest.mock import patch
 
 import dpkt
 
 from verify.pipeline import _verify as verify
+from verify.inputs.traffic import dns_fields
 from verify.tests.window_fixture import window_for
 
 
@@ -48,7 +50,11 @@ def test_exact_domain_native_plan_separates_same_source_dns(tmp_path):
         'business': [{'name': 'same_source_legal_dns',
                       'match': {**common, 'dns_qname': 'lab.test'}, 'max_loss': .01}],
     }
-    result = verify(plan, context)
+    with patch('verify.inputs.traffic.dns_fields', wraps=dns_fields) as parser, \
+         patch('verify.effect.states.application.dns_fields', wraps=dns_fields) as app_parser:
+        result = verify(plan, context)
+    assert parser.call_count == 20  # Each UDP DNS message is parsed once.
+    assert app_parser.call_count == 0
     assert result['passed'] is True
     assert [result[level]['status'] for level in ('range', 'effect')] == [
         'skipped', 'pass']

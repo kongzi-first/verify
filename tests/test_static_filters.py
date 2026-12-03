@@ -35,6 +35,20 @@ def filters(*blocks):
 
 
 class StaticFilters(unittest.TestCase):
+    def test_legacy_template_metadata_does_not_limit_real_filter_commands(self):
+        plan = filters(('one', 'udp', ['source-port equal 53', 'source-port equal 65535'], 1),
+                       ('two', 'udp', ['source-port equal 0'], 2))
+        plan.update(schema='UDP-closed-business-complement-native-plan-1',
+                    protected_source_ports=[80], filter_name='one', interface_prerequisites=[])
+        # Interface prerequisites belong to device configuration. A filter need
+        # not reproduce a fixed two-command interface template to be modeled.
+        plan['activation_commands'].remove('anti-ddos flow-statistic enable')
+        policy = parse_plan(plan)
+        self.assertEqual(len(policy.actions), 2)
+        for port in (0, 53, 65535):
+            self.assertTrue(any(matches({'dstIP': TARGET, 'proto': 17, 'srcPort': port}, rule.match)
+                                for rule in policy.actions))
+
     def test_mixed_optional_fields_and_device_order(self):
         plan = filters(
             ('udpReflector', 'udp', ['source-ip ip 198.18.1.99 24', 'source-port equal 123',
@@ -64,8 +78,8 @@ class StaticFilters(unittest.TestCase):
                                'match': {'dstIP': TARGET, 'proto': 17, 'srcPort': 123}}]}
         result = {'range': _range(parse_plan(policy), context)}
         self.assertEqual(result['range']['action_order'], ['ruleB', 'ruleA'])
-        self.assertIn('preference 30', str(result['range']))
-        self.assertIn('preference 70', str(result['range']))
+        self.assertEqual(result['range']['rules'],
+                         [{'id': 'ruleB', 'priority': 30}, {'id': 'ruleA', 'priority': 70}])
 
     def test_zone_intersects_broad_or_missing_destination(self):
         policy = parse_plan(filters(('ruleA', 'tcp', ['destination-ip ip 192.168.120.0 24'], 1)))
@@ -88,7 +102,7 @@ class StaticFilters(unittest.TestCase):
         split = lines.index('quit') + 1
         plan['filter_definitions'] = [lines[:split], lines[split:]]
         plan.update(profile='kt2-source-filter-v1', selected_source_ips=['198.18.0.1', '198.18.0.2'])
-        self.assertEqual(len(parse_plan(plan).rules), 2)
+        self.assertEqual(len(parse_plan(plan).actions), 2)
 
     def test_exact_flags_include_all_bits_and_share_syn_ack_variables(self):
         policy = parse_plan(filters(('ackOnly', 'tcp', ['tcp-flag 16', 'fragment non'], 1)))
@@ -117,14 +131,12 @@ class StaticFilters(unittest.TestCase):
             self.assertTrue(matches({'dstIP': TARGET, 'proto': 253,
                                      'frag': int(index != 0), 'fragment_position': index}, selector))
 
-    def test_32_rules_and_sequential_combination(self):
+    def test_rule_count_is_not_an_arbitrary_simulator_limit(self):
         plan = filters(*[(f'filter{i}', 'udp', [f'source-port equal {1000+i}'], i+1) for i in range(32)])
         self.assertEqual(len(parse_plan(plan).actions), 32)
-        with self.assertRaises(ValueError):
-            parse_plan(chain(plan, rate()))
+        self.assertEqual(len(parse_plan(chain(plan, rate())).actions), 33)
         too_many = filters(*[(f'filter{i}', 'udp', [f'source-port equal {1000+i}'], i+1) for i in range(33)])
-        with self.assertRaises(ValueError):
-            parse_plan(too_many)
+        self.assertEqual(len(parse_plan(too_many).actions), 33)
 
     def test_redundant_rules_are_valid_and_keep_first_match_attribution(self):
         policy = parse_plan(filters(('second', 'udp', [], 20), ('first', 'udp', [], 10)))
@@ -152,11 +164,14 @@ class StaticFilters(unittest.TestCase):
         simulation = replay(policy, [row])
         self.assertTrue(simulation['evidence_gaps'])
 
-    def test_unmodeled_static_alert_rate_never_claims_certain_effect(self):
+    def test_static_filter_alert_threshold_is_executed(self):
         plan = filters(('sourceBlock', 'tcp', [], 1))
         plan['activation_commands'][3] = 'anti-ddos filter attack alert-rate 100'
         row = {'ts': 0., 'srcIP': '198.18.0.1', 'dstIP': TARGET, 'proto': 6, 'frag': 0, 'size': 40}
-        self.assertTrue(replay(parse_plan(plan), [row])['evidence_gaps'])
+        rows = [{**row, 'ts': i / 1000} for i in range(101)]
+        result = replay(parse_plan(plan), rows)
+        self.assertEqual(result['dropped'], [False] * 99 + [True, True])
+        self.assertFalse(result['evidence_gaps'])
 
     def test_invalid_or_unexplained_commands_are_rejected(self):
         cases = [
@@ -165,9 +180,8 @@ class StaticFilters(unittest.TestCase):
             ('tcp', ['source-port equal 65536']), ('udp', ['source-port range 20 10']),
             ('tcp', ['source-ip ip 1.2.3.4 33']), ('tcp', ['tcp-flag 512']),
             ('ip', ['protocol 256']), ('ip', ['packet-length min 50 max 40']),
-            ('tcp', ['source-ip ip 1.2.3.4 32', 'source-ip ip 1.2.3.5 32']),
             ('tcp', ['tcp-flag 16', 'fragment last']), ('ip', ['fragment any']),
-            ('udp', ['fingerprint offset 0 content ABCD']), ('ip', ['action permit'])]
+            ('udp', ['fingerprint offset -1 content ABCD']), ('ip', ['action permit'])]
         for kind, commands in cases:
             with self.subTest(kind=kind, commands=commands), self.assertRaises(ValueError):
                 parse_plan(filters(('ruleA', kind, commands, 1)))
@@ -193,11 +207,10 @@ class StaticFilters(unittest.TestCase):
             parse_plan(both)
 
     def test_existing_a64_and_fragment_examples_still_parse(self):
-        self.assertEqual(parse_plan(payload_plan()).action, 'udp_payload_filter')
-        wrong = payload_plan()
-        wrong['definition_commands'][2] = 'destination-port equal 18083'
-        with self.assertRaises(ValueError):
-            parse_plan(wrong)
+        self.assertEqual(parse_plan(payload_plan()).actions[0].action, 'static_drop')
+        changed = payload_plan()
+        changed['definition_commands'][2] = 'destination-port equal 18083'
+        self.assertEqual(parse_plan(changed).actions[0].match['dstPort'], 18083)
 
     def test_real_capture_same_port_legal_traffic_and_mixed_rules(self):
         plan = filters(

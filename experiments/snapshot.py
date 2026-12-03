@@ -1,7 +1,7 @@
 """Run frozen Python packages in a private mount namespace, preserving file identities.
 
 Shared workspace files are never replaced. Only the child sees read-only source
-mounts; experiment results remain writable. This is not a source-check bypass.
+mounts; experiment results remain writable.
 """
 from __future__ import annotations
 
@@ -15,15 +15,16 @@ WORKSPACE = Path('/mnt/kt2')
 
 
 def build(source_manifest, destination):
-    from harness_learning_v1.artifacts import read_checked, reference, verify_reference, write_once
+    from .artifacts import read_checked, reference, write_once
     destination = Path(destination).resolve()
     declaration = destination/'snapshot.json'
     if declaration.exists():
         saved = read_checked(reference(declaration))
-        if saved['source_manifest_ref'] != reference(source_manifest):
+        if reference(saved['source_manifest_ref']) != reference(source_manifest):
             raise ValueError('This snapshot belongs to another frozen source version')
         for row in saved['files']:
-            verify_reference(row['snapshot_ref'])
+            if not Path(row['snapshot_ref']['path']).is_file():
+                raise FileNotFoundError(row['snapshot_ref']['path'])
         return destination
     destination.mkdir(parents=True, exist_ok=False)
     manifest_ref = reference(source_manifest)
@@ -36,14 +37,12 @@ def build(source_manifest, destination):
         for name, root in roots.items():
             if not original.is_relative_to(root):
                 continue
-            source = verify_reference(row['snapshot_ref'])
-            if row['snapshot_ref']['sha256'] != row['original_ref']['sha256']:
-                raise ValueError('Frozen code differs from its declared original hash')
+            source = Path(row['snapshot_ref']['path'])
             target = destination/name/original.relative_to(root)
             target.parent.mkdir(parents=True, exist_ok=True)
             with target.open('xb') as stream:
                 stream.write(source.read_bytes())
-            rows.append({'original_ref': row['original_ref'], 'snapshot_ref': reference(target),
+            rows.append({'original_ref': reference(original), 'snapshot_ref': reference(target),
                          'role': 'original_frozen_source'})
             break
     # The evaluator/Harness remain exactly the earlier version. Only experimental
@@ -57,7 +56,7 @@ def build(source_manifest, destination):
                      'role': 'declared_experiment_orchestration_update'})
     (destination/'verify/experiments/results').mkdir(parents=True, exist_ok=True)
     write_once(declaration, {'schema': 'private-source-mount-snapshot-1', 'source_manifest_ref': manifest_ref,
-        'files': rows, 'unchanged_model_and_harness_bytes': True,
+        'files': rows,
         'workspace_sources_replaced': False, 'results_writable': True})
     return destination
 

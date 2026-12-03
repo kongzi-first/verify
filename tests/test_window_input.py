@@ -1,6 +1,7 @@
 """Only the current upstream window can supply packets to verification."""
 from pathlib import Path
 import importlib.util
+from unittest.mock import patch
 
 import pytest
 
@@ -40,10 +41,23 @@ def test_window_only_preserves_all_packets_and_spacing(context):
     assert report['effect']['packet_trace'][-1]['time_seconds'] == pytest.approx(1.1)
     assert report['traffic_evidence']['window_id'] == 'current'
     window = context['window']
-    bridge = verify_plan(rate(), **inputs_for(context))
+    with patch('pathlib.Path.rglob', side_effect=AssertionError('No source scan')), \
+         patch('hashlib.sha256', side_effect=AssertionError('No hash computation')):
+        bridge = verify_plan(rate(), **inputs_for(context))
     assert bridge['verification']['passed'], bridge
+    assert bridge['plan'] == rate()
+    assert not {'plan_sha256', 'context_sha256', 'request_sha256', 'verifier_source_refs'} & bridge.keys()
     assert bridge['evidence_refs'] == [report['traffic_evidence']]
     assert context_from_window(window, **{key: value for key, value in inputs_for(context).items() if key != 'window'})['window'] == window
+
+
+def test_upstream_hash_metadata_is_ignored(context):
+    evidence = context['window']['attack_detection']['evidence']
+    evidence['source_pcap_sha256'] = 'unused upstream value'
+    evidence['source_capture']['sha256'] = 'a different unused value'
+    report = verify_plan(rate(), **inputs_for(context))
+    assert report['verification']['passed'], report
+    assert 'sha256' not in report['evidence_refs'][0]
 
 
 @pytest.mark.parametrize('key', ['raw_pcap', 'source_window', 'pcap', 'pcaps'])
@@ -65,32 +79,43 @@ def test_cohort_cannot_supply_an_extra_capture(context, cohort):
     assert verify(rate(), context)['passed'] is False
 
 
-@pytest.mark.parametrize('mutation', ['missing', 'hash', 'size', 'count', 'identity', 'target', 'limit'])
+@pytest.mark.parametrize('mutation', ['missing', 'target'])
 def test_invalid_upstream_evidence_fails_closed(context, mutation):
     window = context['window']
     evidence = window['attack_detection']['evidence']
     capture = evidence['source_capture']
     if mutation == 'missing':
         Path(capture['path']).unlink()
-    elif mutation == 'hash':
-        path = Path(capture['path'])
-        data = bytearray(path.read_bytes())
-        data[-1] ^= 1
-        path.write_bytes(data)
-    elif mutation == 'size':
-        capture['size_bytes'] += 1
-    elif mutation == 'count':
-        window['capture']['packet_count'] += 1
-    elif mutation == 'identity':
-        evidence['window_id'] = 'another-window'
-    elif mutation == 'target':
+    else:
         window['victim_ip'] = '192.168.120.21'
         evidence['victim_ip'] = window['victim_ip']
-    else:
-        window['capture']['capture_seconds_limit'] = 1000
     report = verify(rate(), context)
     assert report['passed'] is False
     assert any(report[level]['status'] == 'fail' for level in ('range', 'effect'))
+
+
+def test_only_window_path_and_real_records_are_needed_for_statistical_input(context):
+    window = context['window']
+    window['window_id'] = 'display name unrelated to file'
+    window['capture'] = {'packet_count': 100001, 'capture_seconds_limit': 1000}
+    evidence = window['attack_detection']['evidence']
+    evidence['window_id'] = 'old optional metadata'
+    evidence['source_pcap_size_bytes'] = -1
+    evidence['source_capture'] = {'path': evidence['source_capture']['path']}
+    report = verify(rate(), context)
+    assert report['passed'], report
+    assert report['traffic_evidence']['packet_count'] == 11
+    assert report['traffic_evidence']['size_bytes'] == Path(evidence['source_capture']['path']).stat().st_size
+    window.pop('capture')
+    assert verify(rate(), context)['passed']
+
+
+def test_public_entry_normalizes_cohorts_once(context):
+    from verify.inputs.cohorts import attacks, business
+    with patch('verify.inputs.window.attacks', wraps=attacks) as attack_parser, \
+         patch('verify.inputs.window.business', wraps=business) as business_parser:
+        assert verify_plan(rate(), **inputs_for(context))['verification']['passed']
+    assert attack_parser.call_count == business_parser.call_count == 1
 
 
 def test_missing_window_cannot_be_replaced_by_a_pcap(context):

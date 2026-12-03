@@ -1,5 +1,4 @@
 """Build detector-window manifests around bounded regression captures."""
-import hashlib
 import socket
 from pathlib import Path
 
@@ -8,8 +7,7 @@ import dpkt
 
 def window_for(path, target='192.168.120.20', labels=None):
     path = Path(path).resolve()
-    data = path.read_bytes()
-    checksum = hashlib.sha256(data).hexdigest()
+    size = path.stat().st_size
     with path.open('rb') as stream:
         reader = dpkt.pcap.Reader(stream)
         linktype = reader.datalink()
@@ -33,10 +31,10 @@ def window_for(path, target='192.168.120.20', labels=None):
             'capture': {'packet_count': count, 'capture_seconds_limit': 1},
             'attack_detection': {'evidence': {
                 'window_id': path.stem, 'victim_ip': target,
-                'source_pcap_sha256': checksum, 'source_pcap_size_bytes': len(data),
+                'source_pcap_size_bytes': size,
                 'suspicious_packet_offsets': markers,
                 'source_capture': {'path': str(path), 'name': path.name,
-                                   'size_bytes': len(data), 'sha256': checksum}}}}
+                                   'size_bytes': size}}}}
 
 
 def inputs_for(context):

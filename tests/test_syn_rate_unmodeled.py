@@ -48,7 +48,7 @@ class SynRateOnlyTests(unittest.TestCase):
     def test_exact_command_has_unknown_effect(self):
         plan = candidate()
         parsed = parse_plan(plan)
-        self.assertEqual((parsed.action, parsed.variant),
+        self.assertEqual((parsed.actions[0].action, parsed.actions[0].variant),
                          ('tcp_syn_rate_defend', 'target_rate_only'))
         report = verify(plan, self.context())
         self.assertEqual(report['range']['status'], 'skipped')

@@ -29,15 +29,15 @@ def _score(wire, start, end):
 
 
 def episode(report_path, wire, lease):
-    from harness_learning_v1.artifacts import read_checked, reference, digest
+    from .artifacts import read_checked, reference
     report_ref = reference(report_path); report = read_checked(report_ref)
     inputs = read_checked(report['input_ref'])
     timing_path = report_path.parent/'verification-timing.json'
     timing = read_checked(reference(timing_path))
-    if timing['verification_ref'] != report_ref:
+    if reference(timing['verification_ref']) != report_ref:
         raise ValueError('Timing belongs to another verification')
     result = {'schema': SCHEMA, 'verification_ref': report_ref, 'prediction': report.get('prediction'),
-              'native_plan_sha256': report['plan_sha256'],
+              'native_plan': report['plan'],
               'pre_window': inputs['window']['time_range_Client_unix'], 'timing': timing, 'post_windows': []}
     if not report['verification']['passed']:
         return {**result, 'status': 'predeployment_rejected', 'reason': 'No configuration was authorized by this check'}
@@ -46,7 +46,7 @@ def episode(report_path, wire, lease):
     folder, state = lease
     request = read_checked(reference(folder/'request.json'))
     binding = read_checked(state.get('activation_binding_ref') or request['binding_ref'])
-    if digest(binding['native_plan']) != report['plan_sha256']:
+    if binding['native_plan'] != report['plan']:
         raise ValueError('Prediction and applied configuration differ')
     receipt_ref = state.get('activation_receipt_ref') or state.get('first_receipt_ref')
     if receipt_ref is None:
@@ -56,7 +56,8 @@ def episode(report_path, wire, lease):
     frozen = folder/'prospective-episode.json'
     if frozen.exists():
         declaration = read_checked(reference(frozen))
-        if declaration['verification_ref'] != report_ref or declaration['configuration_receipt_ref'] != receipt_ref:
+        if (reference(declaration['verification_ref']) != report_ref or
+                reference(declaration['configuration_receipt_ref']) != reference(receipt_ref)):
             raise ValueError('Post-window declaration belongs to another deployment')
         windows = declaration['post_windows']
         result['window_declaration_ref'] = reference(frozen)
@@ -102,7 +103,7 @@ def episode(report_path, wire, lease):
 
 
 def analyze(root, case_map=None):
-    from harness_learning_v1.artifacts import reference, read_checked, write_once
+    from .artifacts import reference, read_checked, write_once
     root = Path(root).resolve()
     declaration = read_checked(reference(root/'experiment.json'))
     if declaration.get('schema') != SCHEMA:
@@ -167,7 +168,7 @@ def analyze(root, case_map=None):
                     trial_result_ref=reference(trial_path), trial_error=trial['error'],
                     original_owner_state_refs=[reference(p) for p in state_paths],
                     original_native_readiness_errors=failures,
-                    cleanup_verified=not trial['cleanup_errors'] and trial['configuration_before_sha256']==trial['configuration_after_sha256'],
+                    cleanup_without_errors=not trial['cleanup_errors'],
                     observation_timings=[read_checked(reference(p)) for p in (folder/'defended').rglob('observation-timing.json')])
                 scenarios.append(item)
                 continue
@@ -184,16 +185,16 @@ def analyze(root, case_map=None):
                 states.append((p.parent, read_checked(reference(p))))
             for path in sorted((folder/'defended').rglob('verification.json')):
                 ref = reference(path)
-                matches = [(p, s) for p, s in states if s.get('verification_ref') == ref]
+                matches = [(p, s) for p, s in states
+                           if s.get('verification_ref') and reference(s['verification_ref']) == ref]
                 if len(matches) > 1:
                     raise ValueError('Multiple leases claim the same original prediction')
                 item['episodes'].append(episode(path, wire, matches[0] if matches else None))
             item['episodes'].sort(key=lambda value: value['pre_window'][0])
             item['status'] = 'complete' if item['episodes'] and all(
                 e['status'] == 'complete' for e in item['episodes']) else 'incomplete'
-            item['cleanup_verified'] = not wire['trial']['cleanup_errors'] and (
-                wire['trial']['configuration_before_sha256'] == wire['trial']['configuration_after_sha256'])
-            if not item['cleanup_verified']:
+            item['cleanup_without_errors'] = not wire['trial']['cleanup_errors']
+            if not item['cleanup_without_errors']:
                 item['status'] = 'incomplete'
         except Exception as exc:
             item.update(status='incomplete', reason=type(exc).__name__+': '+str(exc))
@@ -227,7 +228,7 @@ def render(output, scenarios):
             prediction = e['prediction'] or {}
             for w in e['post_windows'] or [{'name': '', 'status': e['status'], 'reasons': [e.get('reason', '')]}]:
                 actual = w.get('actual', {})
-                row = {'scenario': case['scenario'], 'plan': e['native_plan_sha256'], 'window': w['name'],
+                row = {'scenario': case['scenario'], 'plan': e['verification_ref']['path'], 'window': w['name'],
                     'start': w.get('start'), 'end': w.get('end'), 'status': w['status'], 'reason': '; '.join(w['reasons']),
                     'predicted_leakage': prediction.get('leakage_rate'), 'actual_leakage': actual.get('leakage_rate'),
                     'predicted_false_positive': prediction.get('false_positive_rate'),

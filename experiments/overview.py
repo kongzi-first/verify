@@ -100,7 +100,7 @@ def render(report_path):
              '第二份配置下发较晚，未满足这个旧条件。本报告保留该失败，不授予旧资格；'
              '直接核验原始打流与完整抓包后，按预先约定的连续三个时间窗口独立计数。'
              '期间因共享源码变化而中止的两次对照尝试不参与结果统计，原始记录保留；'
-             '后续运行使用只读代码快照，模型与 Harness 源码一致性有独立哈希证明。</p>',
+             '后续运行使用只读代码快照。</p>',
              '<p><a href="report.json">完整 JSON</a> · <a href="summary.csv">逐窗口 CSV</a> · '
              '<a href="report.html">详细表</a> · <a href="forecast-vs-actual.pdf">图 PDF</a></p>']
     (output/'overview.html').write_text('\n'.join(parts))

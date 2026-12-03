@@ -9,8 +9,9 @@ import unittest
 
 import dpkt
 from verify.deployment import verify_plan
-from verify.effect.traffic_state import TrafficState
-from verify.rules.native import NativePolicy, parse_plan
+from verify.effect.states import FlowState, ApplicationState
+from verify.rules.model import Rule, Policy
+from verify.rules.native import parse_plan
 from verify.pipeline import _verify as verify
 from verify.tests.window_fixture import window_for, inputs_for
 from verify.effect.runtime import replay
@@ -104,9 +105,8 @@ def tls_rows(source=ATTACK, port=40000, start=0, follow=10, complete=False):
 
 
 def policy_actions(*actions):
-    return NativePolicy(TARGET, 'sequential_combination', 'ordered', 'test', {'dstIP': TARGET},
-                        actions=actions, action_ids=tuple(f'a{i}' for i in range(len(actions))),
-                        order_source='test_explicit_order')
+    return Policy(TARGET, tuple(replace(action, id=f'a{i}') for i, action in enumerate(actions)),
+                  'test_explicit_order')
 
 
 def write_pcap(path, rows):
@@ -163,9 +163,9 @@ class Parsing(unittest.TestCase):
         with self.assertRaises(ValueError): parse_plan(plan)
 
     def test_original_single_plan_and_order(self):
-        self.assertEqual(parse_plan(rate()).action, 'destination_rate_limit')
+        self.assertEqual(parse_plan(rate()).actions[0].action, 'destination_rate_limit')
         p = parse_plan(chain(payload_plan(), rate('udp')))
-        self.assertEqual([a.action for a in p.actions], ['udp_payload_filter', 'destination_rate_limit'])
+        self.assertEqual([a.action for a in p.actions], ['static_drop', 'destination_rate_limit'])
 
     def test_all_supported_standard_families_in_one_flat_plan(self):
         dns = single('dns_source_query_rate_limit', 'query',
@@ -209,9 +209,10 @@ class Parsing(unittest.TestCase):
 class PacketExecution(unittest.TestCase):
     def test_first_drop_skips_later_bucket_and_reordering_changes_result(self):
         rows = [{'ts': i*.001, 'srcIP': ATTACK, 'dstIP': TARGET, 'proto': 17, 'frag': 0,
-                 'ip_len': 92, 'payload_class': 'a64', 'srcPort': 40000, 'dstPort': 18082, 'size': 92}
+                 'ip_len': 92, 'payload_class': 'a64', 'payload': b'A'*64,
+                 'fragment_position': 0, 'srcPort': 40000, 'dstPort': 18082, 'size': 92}
                 for i in range(20)]
-        rows.append({**rows[0], 'ts': .02, 'srcIP': LEGAL, 'payload_class': 'none'})
+        rows.append({**rows[0], 'ts': .02, 'srcIP': LEGAL, 'payload_class': 'none', 'payload': b'N'*64})
         a = replay(parse_plan(chain(payload_plan(), rate('udp'))), rows)
         b = replay(parse_plan(chain(rate('udp'), payload_plan())), rows)
         self.assertFalse(a['dropped'][-1])
@@ -263,7 +264,7 @@ class PacketExecution(unittest.TestCase):
         self.assertEqual(result['actions']['step2']['candidate_packets'], 0)
 
     def test_upstream_drop_prevents_tls_observation(self):
-        blocker = NativePolicy(TARGET, 'static_drop', 'test', 'test', {'dstIP': TARGET})
+        blocker = Rule(TARGET, 'static_drop', 'test', 'test', {'dstIP': TARGET})
         p = policy_actions(blocker, parse_plan(tls(concurrent=1)).actions[0])
         result = replay(p, tls_rows())
         self.assertEqual(result['actions']['a1']['received_packets'], 2)  # only reverse SYNACK/Hello reach it
@@ -275,13 +276,18 @@ class PacketExecution(unittest.TestCase):
         self.assertTrue(replay(p, tls_rows(complete=True))['dropped'][-1])
 
     def test_reused_port_and_out_of_order_tcp(self):
-        observer = TrafficState(TARGET)
+        flows = FlowState(TARGET)
+        observer = ApplicationState(flows)
         hello = hs(1)
         rows = [tcp(0, flags=dpkt.tcp.TH_SYN, seq=99), tcp(.1, seq=103, payload=hello[3:]),
                 tcp(.2, seq=100, payload=hello[:3])]
-        for row in rows: observer.feed(row)
+        for row in rows:
+            flows.observe(row)
+            observer.observe(row)
         self.assertTrue(next(iter(observer.connections.values()))['tls_client_hello'])
-        observer.feed(tcp(2, flags=dpkt.tcp.TH_SYN, seq=999))
+        row = tcp(2, flags=dpkt.tcp.TH_SYN, seq=999)
+        flows.observe(row)
+        observer.observe(row)
         self.assertEqual(len(observer.connections), 2)
 
     def test_equal_timestamps_preserve_capture_order(self):
@@ -301,12 +307,12 @@ class PacketExecution(unittest.TestCase):
         self.assertEqual(replay(parse_plan(plan), rows)['dropped'], [False, True, False, False])
 
     def test_alert_window_and_source_proxy(self):
-        ack = NativePolicy(TARGET, 'tcp_first_packet_discard', 'ack', 'test',
+        ack = Rule(TARGET, 'tcp_first_packet_discard', 'ack', 'test',
                            {'dstIP': TARGET, 'proto': 6, 'tcp_syn': 0, 'tcp_ack': 1, 'tcp_rst': 0},
                            parameters={'alert_pps': 2, 'alert_kbps': 200000, 'lower_ms': 0, 'upper_ms': 100})
         rows = [tcp(t, port=40000+i) for i, t in enumerate([0, 2, 2.1])]
         self.assertEqual(replay(policy_actions(ack), rows)['dropped'], [False, False, True])
-        synack = NativePolicy(TARGET, 'synack_source_detect', 'source_detect', 'test',
+        synack = Rule(TARGET, 'synack_source_detect', 'source_detect', 'test',
                              {'dstIP': TARGET, 'proto': 6, 'tcp_syn': 1, 'tcp_ack': 1, 'tcp_rst': 0},
                              parameters={'alert_pps': 1})
         rows = [tcp(0, inbound=False, flags=dpkt.tcp.TH_SYN),
@@ -387,12 +393,13 @@ class EndToEnd(unittest.TestCase):
     def test_mixed_chain_replays_fragments_with_upstream_labels(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)/'fragments.pcap'
-            original = NativePolicy(TARGET, 'static_drop', 'fragment', 'fragment-filter',
+            original = Rule(TARGET, 'static_drop', 'fragment', 'fragment-filter',
                                     {'dstIP': TARGET, 'proto': 253, 'fragment_position': 1,
                                      'ip_len': 36}, parameters={'alert_pps': 1})
             # Runtime decisions and grouping are exercised using actual fragments below.
             from verify.effect.evaluation import _check_loaded
             from verify.inputs.traffic import load_traffic
+            from verify.inputs.window import prepare_context
             with path.open('wb') as stream:
                 writer = dpkt.pcap.Writer(stream, linktype=dpkt.pcap.DLT_RAW)
                 for index, source in enumerate([ATTACK, LEGAL]):
@@ -413,8 +420,9 @@ class EndToEnd(unittest.TestCase):
                                      'match': {'dstIP': TARGET, 'srcIP': LEGAL, 'proto': 253, 'frag': 1},
                                      'packet_profile': {'first_ip_length': 44, 'last_ip_length': 28},
                                      'max_loss': 0}]}
+            context, capture, markers = prepare_context(context)
             result = _check_loaded(policy_actions(original, parse_plan(rate()).actions[0]),
-                                   context, load_traffic(context))
+                                   context, load_traffic(context, capture=capture, markers=markers))
             self.assertEqual(result['status'], 'pass', result)
             self.assertEqual(result['attacks']['fragment']['samples'], 2)
             self.assertEqual(result['business']['normal_frag']['samples'], 2)

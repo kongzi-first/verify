@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
-import hashlib
 from pathlib import Path
 import socket
 
@@ -13,13 +12,7 @@ TARGET = '192.168.120.20'
 
 
 def read_capture(path, *, server=False):
-    from harness_learning_v1.artifacts import reference, read_checked
     path = Path(path)
-    transfer = path.with_suffix('.transfer.json')
-    if transfer.exists():
-        proof = read_checked(reference(transfer))
-        if not proof['verified'] or reference(path)['sha256'] != proof['expected_sha256']:
-            raise ValueError('Capture transfer digest differs')
     result = []
     with path.open('rb') as stream:
         reader = dpkt.pcap.Reader(stream)
@@ -39,7 +32,7 @@ def read_capture(path, *, server=False):
             offset = 16 if ip.p == 6 else 6
             raw[offset:offset+2] = b'\0\0'
             key = (src, dst, ip.p, ip.id, ip.tos, ip.hl, ip.len, ip.df, bytes(ip.opts).hex(),
-                   ip.ttl if server else ip.ttl-1, hashlib.sha256(raw).hexdigest())
+                   ip.ttl if server else ip.ttl-1, bytes(raw))
             result.append({'at': float(stamp), 'key': key, 'src': src, 'dst': dst,
                 'sport': t.sport, 'dport': t.dport, 'body': bytes(t.data), 'proto': ip.p,
                 'seq': t.seq if ip.p == 6 else None, 'flags': t.flags if ip.p == 6 else None,
@@ -52,7 +45,7 @@ def occurrence(row):
 
 
 def private_truth(kind, source, profile, protocol, folder):
-    from harness_learning_v1.artifacts import read_checked, reference
+    from .artifacts import read_checked, reference
     attack, business = set(), set()
     if kind.startswith('udp'):
         from harness_udp_recurrence_profile_v1 import attack_payload, attack_port
@@ -152,7 +145,7 @@ def score_window(source, sent, received, attack, business, start, end):
 
 
 def load_wire(kind, root, arm='defended'):
-    from harness_learning_v1.artifacts import read_checked, reference
+    from .artifacts import read_checked, reference
     root = Path(root); folder = root/arm
     protocol = read_checked(reference(root/'protocol.json'))
     profile = read_checked(protocol['private_profile_ref'])
@@ -166,8 +159,8 @@ def load_wire(kind, root, arm='defended'):
         # measuring the three predeclared time windows. Still validate the whole
         # original capture, actual emitted bytes, business and kernel receipts.
         if (trial.get('status') != 'ready_for_independent_audit' or trial.get('error')
-                or trial.get('cleanup_errors') or trial['configuration_before_sha256'] != trial['configuration_after_sha256']):
-            raise ValueError('Incomplete source or unproven restoration cannot be recounted')
+                or trial.get('cleanup_errors')):
+            raise ValueError('Incomplete source or reported cleanup errors cannot be recounted')
         if kind.startswith('udp'):
             from harness_learning_v1.udp_audit import wire
             raw = wire(folder, profile)

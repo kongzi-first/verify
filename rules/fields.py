@@ -15,6 +15,8 @@ def normalize_match(selector):
     if 'tcp_flags' not in result:
         return result
     flags = result.pop('tcp_flags')
+    if isinstance(flags, dict) and set(flags) == {'in'}:
+        return {'all': [result, {'any': [normalize_match({'tcp_flags': value}) for value in flags['in']]}]}
     if type(flags) is not int or not 0 <= flags <= 511:
         raise ValueError('tcp_flags 必须是 0–511 的精确整数')
     for field, value in [('proto', 6), *[(name, int(bool(flags & bit)))

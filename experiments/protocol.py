@@ -31,7 +31,7 @@ def post_windows(pre, confirmed):
 
 
 def binding_settings(binding):
-    from harness_learning_v1.artifacts import read_checked
+    from .artifacts import read_checked
     review = read_checked(binding['review_ref'])
     context = read_checked(review['context_ref'])
     if 'protocol_ref' not in context and context.get('bootstrap_ref'):
@@ -71,7 +71,7 @@ def prediction(effect):
 
 
 def declare_episode(campaign, handle):
-    from harness_learning_v1.artifacts import read_checked, reference, write_once
+    from .artifacts import read_checked, reference, write_once
     folder = Path(handle['folder'])
     state = read_checked(reference(folder/'state.json'))
     source = state.get('verification_ref')
@@ -85,11 +85,11 @@ def declare_episode(campaign, handle):
     path = folder/'prospective-episode.json'
     if path.exists():
         episode = read_checked(reference(path))
-        if episode['verification_ref'] != source:
+        if reference(episode['verification_ref']) != reference(source):
             raise ValueError('An observation episode cannot change its prediction')
     else:
         episode = {'schema': SCHEMA, 'verification_ref': source,
-                   'native_plan_sha256': report['plan_sha256'],
+                   'native_plan': report['plan'],
                    'configuration_receipt_ref': state.get('activation_receipt_ref') or state['first_receipt_ref'],
                    'post_windows': post_windows(inputs['window']['time_range_Client_unix'], boundary)}
         write_once(path, episode)
@@ -106,7 +106,7 @@ def defer_feedback(campaign, result, ctx):
     """Keep P during three fixed windows; business/ownership failures bypass it."""
     if not validate(campaign.protocol.get('verification_experiment')):
         return result
-    from harness_learning_v1.artifacts import read_checked
+    from .artifacts import read_checked
     lease = ctx.facts['current'].get('lease')
     if not lease:
         return result
@@ -130,7 +130,7 @@ def finish_pending(campaign, handle, ctx):
     """
     if not validate(campaign.protocol.get('verification_experiment')):
         return None
-    from harness_learning_v1.artifacts import read_checked, reference
+    from .artifacts import read_checked, reference
     feedback = ctx.facts['current'].get('feedback') or ctx.facts['current'].get('last_failure_feedback') or {}
     if emergency(feedback) or campaign.source_finished():
         return None

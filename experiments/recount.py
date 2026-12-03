@@ -5,7 +5,6 @@ proofs remain prerequisites supplied by the main measurement audit.
 """
 from collections import Counter, defaultdict
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import socket
@@ -28,7 +27,7 @@ def packets(paths):
                 offset = 16 if ip.p == 6 else 6
                 raw[offset:offset+2] = b'\0\0'
                 # Deliberately omits TTL/header fields used by the main reader.
-                key = (ip.src.hex(), ip.dst.hex(), ip.p, ip.id, hashlib.sha256(raw).hexdigest())
+                key = (ip.src.hex(), ip.dst.hex(), ip.p, ip.id, bytes(raw))
                 rows.append((float(stamp), key, socket.inet_ntoa(ip.src), transport.sport,
                              transport.dport, transport.flags if ip.p == 6 else 0,
                              transport.seq if ip.p == 6 else None))
@@ -103,7 +102,7 @@ def recount(report_path):
                                'arrived_upper': sum(min(n, arrived[k]) for k, n in counter.items())}
                     if any(actual[label][k] != v for k, v in numbers.items()):
                         raise ValueError(f'Second recount differs: {kind} {window["name"]} {label}')
-                    checks.append({'scenario': kind, 'plan': episode['native_plan_sha256'],
+                    checks.append({'scenario': kind, 'plan': episode['verification_ref']['path'],
                                    'window': window['name'], 'cohort': label, **numbers})
     return {'passes': bool(checks), 'method': 'Independent reader and reduced packet key; compare raw counts, not rounded rates',
             'checked_cohort_windows': len(checks), 'checks': checks,

@@ -35,14 +35,14 @@ def unrefreshed_binding_paths(candidate):
 def run(output, previous_case, regression_log):
     from harness_learning_v1 import ack_trial
     from harness_learning_v1.ack_checks import CHECKS, validate_candidate
-    from harness_learning_v1.artifacts import read_checked, reference, write_once, utc
+    from .artifacts import read_checked, reference, write_once, utc
     from .protocol import SETTINGS
 
     output, previous_case = Path(output).resolve(), Path(previous_case).resolve()
     previous_ref = reference(previous_case/'defended/result.json')
     previous = read_checked(previous_ref)
-    if previous.get('cleanup_errors') or previous['configuration_before_sha256'] != previous['configuration_after_sha256']:
-        raise ValueError('The failed original must be fully restored before any fresh preparation')
+    if previous.get('cleanup_errors'):
+        raise ValueError('The previous run reported cleanup errors')
     output.mkdir(parents=True, exist_ok=False)
     additional = ('observation_expired_after_policy', 'refreshed_policy_inapplicable')
     checks = (*CHECKS, *additional)

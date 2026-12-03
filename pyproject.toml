@@ -20,6 +20,7 @@ packages = [
     "verify.inputs",
     "verify.rules",
     "verify.effect",
+    "verify.effect.states",
     "verify.vendor",
     "verify.vendor.ndd",
     "verify.vendor.mcp",
