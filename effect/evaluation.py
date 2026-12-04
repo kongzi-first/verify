@@ -1,106 +1,116 @@
-"""Evaluate statistical actions on all W packets, grouped by upstream suspect labels."""
+"""Count outcomes by upstream cohort, retaining only aggregate explanations."""
 import time
 from ..inputs.cohorts import fraction
 from ..rules.matching import matches
+from ..feedback import result, explain
+from .actions import Decision
 from .runtime import replay
 from .models import ModelUnavailable
 
 
-def failure(code, message, *, status='fail'):
-    return {'status': status, 'summary': message,
-            'findings': [{'code': code, 'evidence': message}]}
+class Outcomes:
+    def __init__(self, context):
+        self.attacks, self.business = context['attacks'], context['business']
+        self.counts = {(kind, item['name']): [0, 0] for kind, items in (
+            ('attack', self.attacks), ('business', self.business)) for item in items}
+        self.causes = {key: {} for key in self.counts}
+
+    def observe(self, packet, owner, decisions):
+        # Labels are read AFTER execution and cannot affect defense decisions.
+        groups = [('attack', item['name']) for item in self.attacks
+                  if item['observation_index'] in packet.get('suspect_attacks', ())]
+        if not packet.get('suspect', False):
+            groups += [('business', item['name']) for item in self.business
+                       if item.get('match') and matches(packet, item['match'])]
+        if owner is not None:
+            _, last = next(pair for pair in reversed(decisions) if pair[1].dropped)
+            path = [(owner, last)]
+        else:
+            path = [(identity, decision) for identity, decision in decisions
+                    if decision.reason not in {'outside_match', 'not_listed'} and not identity.startswith('__list:')]
+            if not path: path = [('', Decision(reason='no_match'))]
+        # A leaked packet belongs to ONE complete observed pass path.
+        key = tuple((identity, decision.reason) for identity, decision in path)
+        for group in groups:
+            counts = self.counts[group]
+            counts[0] += 1
+            counts[1] += owner is not None
+            if group[0] == 'attack' and owner is None or group[0] == 'business' and owner is not None:
+                bucket = self.causes[group]
+                if key not in bucket:
+                    explanation = '；'.join(
+                        (identity + '：' if identity else '') + explain(decision)
+                        for identity, decision in path[:3])
+                    if len(path) > 3: explanation += f'；另有{len(path) - 3}项检查未丢弃'
+                    bucket[key] = {'packets': 0, 'reason': explanation}
+                bucket[key]['packets'] += 1
+
+    def report(self):
+        attack_results, business_results, issues = {}, {}, []
+        failed = incomplete = False
+        for kind, items in (('attack', self.attacks), ('business', self.business)):
+            for item in items:
+                name = item['name']
+                total, lost = self.counts[kind, name]
+                rate = lost / total if total else None
+                target = item.get('min_reduction' if kind == 'attack' else 'max_loss')
+                valid_target = fraction(target)
+                measured = {'samples': total, 'blocked' if kind == 'attack' else 'dropped': lost,
+                            'rate': rate, 'minimum' if kind == 'attack' else 'maximum': target if valid_target else None}
+                (attack_results if kind == 'attack' else business_results)[name] = measured
+                if kind == 'business' and not item.get('match'):
+                    incomplete = True
+                    issues.append({'group': name, 'phenomenon': f'业务{name}未提供匹配范围，本项未验证。'})
+                    continue
+                if not total:
+                    incomplete = True
+                    issues.append({'group': name, 'phenomenon': f"窗口内没有{'攻击分量' if kind == 'attack' else '正常业务'}{name}的样本，本项未验证。"})
+                    continue
+                if not valid_target:
+                    incomplete = True
+                    issues.append({'group': name, 'phenomenon': f'{name}未提供有效的指标目标；已返回本窗口计算值。'})
+                missed = valid_target and (rate < target if kind == 'attack' else rate > target)
+                failed |= missed
+                causes = sorted(self.causes[kind, name].values(), key=lambda entry: -entry['packets'])
+                if causes:
+                    affected = total - lost if kind == 'attack' else lost
+                    issue = {'group': name, 'phenomenon': f"{name}{'漏过' if kind == 'attack' else '误丢'}{affected}/{total}包" +
+                             ('，未达到配置要求。' if missed else '。'), 'causes': causes[:3]}
+                    remaining = sum(cause['packets'] for cause in causes[3:])
+                    if remaining: issue['other_packets'] = remaining
+                    issues.append(issue)
+        if not self.business:
+            incomplete = True
+            issues.append({'phenomenon': '未提供正常业务通道，本次未验证业务误伤。'})
+        return attack_results, business_results, issues, failed, incomplete
 
 
-def _check_loaded(policy, context, traffic, timing_ms=None):
-    attacks, business = context['attacks'], context['business']
-    rows, gaps, _ = traffic
-    if not rows or any('suspect_attacks' not in row for row in rows):
-        return failure('EFFECT_LABELS_MISSING', '效果验证需要完整窗口和上游可疑包标记')
-    initial_state=context['window'].get('observer_state')
-    replay_started = time.perf_counter()
+def _check_loaded(policy, context, traffic, timing_ms=None, *, export_state=False):
+    rows, _, _ = traffic
+    outcomes = Outcomes(context)
+    started = time.perf_counter()
     try:
-        simulation = replay(policy, rows, initial_state=initial_state,
+        simulation = replay(policy, rows, initial_state=context['window'].get('observer_state'),
                             window_start=context['window'].get('time_range_Client_unix', [None])[0],
-                            include_trace=context.get('include_packet_trace', False))
+                            export_state=export_state, on_packet=outcomes.observe)
     except ModelUnavailable as exc:
-        return failure(exc.code, str(exc), status='unknown')
-    if timing_ms is not None:
-        timing_ms['effect_replay'] = round((time.perf_counter() - replay_started)*1000, 3)
-    dropped = simulation['dropped']
-    gaps = [*gaps, *simulation['evidence_gaps']]
-    common = {'model': 'state_match_action', 'execution': simulation['execution'],
-              'actions': simulation['actions'], 'emitted_events': simulation['emitted_events'],
-              'assumptions': simulation['execution']['assumptions'],
-              'classification_source': 'upstream_suspicious_packet_offsets'}
-    if simulation['state_after']:
-        common['state_after'] = simulation['state_after']
-    if context.get('include_packet_trace') is True:
-        common['packet_trace'] = [{'index': index, 'time_seconds': row['ts'],
-                                  'dropped': dropped[index], 'dropped_by': simulation['dropped_by'][index],
-                                  'actions': simulation['packet_details'][index]}
-                                 for index, row in enumerate(rows)]
-    if not business or any(not row.get('match') for row in business):
-        return {**failure('EFFECT_GROUP_MISSING', '缺少正常业务模板',
-                          status='unknown'), **common}
-
-    def measure(indices):
-        lost = sum(dropped[i] for i in indices)
-        ratio = lost/len(indices) if indices else None
-        return {'metric': 'packets', 'samples': len(indices), 'certain_samples': len(indices),
-                'uncertain_samples': 0, 'model_dropped_samples': lost,
-                'loss_bounds': (ratio, ratio) if ratio is not None else None}
-
-    attack_results = {}
-    for index, attack in enumerate(attacks):
-        label = attack.get('observation_index', index)
-        attack_results[attack['name']] = measure(
-            [i for i, row in enumerate(rows) if label in row['suspect_attacks']])
-    totals = {}
-    for item in business:
-        measured = measure([i for i, row in enumerate(rows)
-                            if not row['suspect'] and matches(row, item['match'])])
-        totals[item['name']] = {**measured, 'packets': measured['samples'],
-                               'model_dropped_packets': measured['model_dropped_samples'],
-                               'model_loss_rate': measured['loss_bounds'][0] if measured['loss_bounds'] else None}
-    if any(sum(matches(row, item['match']) for item in business) > 1
-           for row in rows if not row['suspect']):
-        gaps.append('多项正常业务模板重叠')
-    samples_ready = all(row['loss_bounds'] is not None for row in [*attack_results.values(), *totals.values()])
-    targets_ready = all(fraction(row.get('min_reduction')) for row in attacks) and all(
-        fraction(row.get('max_loss')) for row in business)
-    if gaps or not samples_ready or not targets_ready:
-        status = 'unknown'
-        code = 'EFFECT_EVIDENCE_INVALID' if gaps else 'EFFECT_SAMPLE_MISSING' if not samples_ready else 'EFFECT_LIMIT_MISSING'
-    else:
-        passed = all(attack_results[row['name']]['loss_bounds'][0] >= row['min_reduction'] for row in attacks) and all(
-            totals[row['name']]['model_loss_rate'] <= row['max_loss'] for row in business)
-        status = 'pass' if passed else 'fail'
-        code = 'EFFECT_TARGET_MISSED'
-    def percent(row):
-        return '无样本' if row['loss_bounds'] is None else f"{row['loss_bounds'][0]:.1%}"
-    summary = f'按完整窗口逐包执行{len(policy.actions)}个动作；{len(rows)}包；' + '；'.join(
-        f'可疑流量 {name} 模型阻断 {percent(row)}' for name, row in attack_results.items())
-    summary += '；' + '；'.join(f'业务 {name} 模型损失 {percent(row)}' for name, row in totals.items())
-    first = next(iter(attack_results.values()))
-    result = {**common, 'status': status, 'summary': summary, 'attacks': attack_results, 'business': totals,
-              'attack_packets': first['samples'], 'model_attack_dropped_packets': first['model_dropped_samples'],
-              'model_reduction': first['loss_bounds'][0] if first['loss_bounds'] else None,
-              'findings': [] if status == 'pass' else [{'code': code, 'evidence': '；'.join(gaps) or summary}],
-              'evidence_gaps': sorted(set(gaps))}
-    labels = {a.get('observation_index', j) for j, a in enumerate(attacks)}
-    indices = [i for i, row in enumerate(rows) if row['suspect_attacks'] & labels]
-    union_lost = sum(dropped[i] for i in indices)
-    result['combined'] = {'metric': 'packets', 'attack_packets': len(indices),
-                          'model_attack_dropped_packets': union_lost,
-                          'model_reduction': union_lost/len(indices) if indices else None,
-                          'scope': 'deduplicated_union_of_upstream_suspect_labels', 'business': totals}
-    inbound = [i for i in indices if rows[i].get('dstIP') == policy.target]
-    inbound_business = {item['name']: measure([i for i, row in enumerate(rows)
-        if row.get('dstIP') == policy.target and not row['suspect'] and matches(row, item['match'])])
-        for item in business}
-    result['inbound'] = {'metric': 'packets', 'attack_packets': len(inbound),
-        'model_attack_dropped_packets': sum(dropped[i] for i in inbound),
-        'business': inbound_business, 'scope': 'toward_protected_target'}
-    if len(policy.actions) == 1:
-        result['trigger'] = next(iter(simulation['actions'].values()))['trigger']
-    return result
+        return result('statistical', summary='统计性验证未完成。', issues=[{'phenomenon': str(exc)}])
+    finally:
+        if timing_ms is not None: timing_ms['execute'] = (time.perf_counter() - started) * 1000
+    started = time.perf_counter()
+    attacks, business, issues, failed, incomplete = outcomes.report()
+    for problem in simulation['issues']:
+        incomplete = True
+        descriptions = {
+            'incomplete_TCP_header': '观察到的报文缺少完整TCP头，会话有效性检查未完成',
+            'ambiguous_initial_SYN': '同一SYN匹配了多条活动连接记录，未能唯一绑定会话',
+            'conflicting_SYNACK': '同一连接记录收到序列号相互冲突的SYNACK',
+            'unmatched_or_ambiguous_SYNACK': '观察到的SYNACK没有唯一匹配的先前SYN记录',
+            'ambiguous_generation': '同一报文匹配了多个连接代际，未能唯一绑定会话'}
+        issues.append({'phenomenon': '本次模型限制：' + descriptions.get(problem, problem)})
+    summary = ('统计性验证未通过。' if failed else '统计性验证未完成全部检查。' if incomplete else '统计性验证通过。')
+    report = result('statistical', passed=not failed and not incomplete, summary=summary,
+                    attacks=attacks, business=business, issues=issues)
+    if export_state: report['state_after'] = simulation.get('state_after')
+    if timing_ms is not None: timing_ms['summary'] = (time.perf_counter() - started) * 1000
+    return report

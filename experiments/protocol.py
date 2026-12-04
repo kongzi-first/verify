@@ -51,23 +51,17 @@ def clock_bounds(samples):
     return lo, hi
 
 
-def prediction(effect):
-    combined = effect.get('inbound') or effect.get('combined')
-    if not combined:
-        return {'status': effect.get('status', 'unknown'), 'reason': effect.get('summary'),
-                'leakage_rate': None, 'false_positive_rate': None}
-    count = combined['attack_packets']
-    # These are the disjoint upstream B cohorts; overlapping B is rejected by evaluation.
-    business = list(combined['business'].values())
-    normal = sum(b['samples'] for b in business)
-    lost = sum(b['model_dropped_samples'] for b in business)
-    return {'status': effect['status'], 'attack_samples': count,
-            'attack_forwarded': count-combined['model_attack_dropped_packets'],
-            'business_samples': normal, 'business_dropped': lost,
-            'leakage_rate': (count-combined['model_attack_dropped_packets'])/count if count else None,
-            'false_positive_rate': lost/normal if normal else None,
-            'classification': 'upstream_suspicious_offsets_and_unmarked_B',
-            'business_directions': 'toward_protected_target'}
+def prediction(report):
+    """Experimental scalar comparison only for a single measured cohort per side.
+
+    Multiple groups can overlap; never sum them into a fabricated union rate.
+    """
+    attacks, business = report['attacks'], report['business']
+    attack = next(iter(attacks.values())) if len(attacks) == 1 else {}
+    normal = next(iter(business.values())) if len(business) == 1 else {}
+    return {'passed': report['passed'], 'reason': report['summary'],
+            'leakage_rate': 1 - attack['rate'] if attack.get('rate') is not None else None,
+            'false_positive_rate': normal.get('rate'), 'attacks': attacks, 'business': business}
 
 
 def declare_episode(campaign, handle):

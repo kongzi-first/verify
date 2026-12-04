@@ -5,7 +5,7 @@ from copy import deepcopy
 import dpkt
 import pytest
 
-from verify.effect.runtime import replay
+from verify.tests.replay_fixture import replay
 from verify.rules.native import parse_plan
 from verify.tests.test_ack_state import compile_plan, packet, TARGET, SOURCE
 from verify.tests.test_sequential import tls, tls_rows, tcp, rate

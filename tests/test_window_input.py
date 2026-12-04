@@ -28,7 +28,7 @@ def context(tmp_path):
                        'match': {'srcIP': ATTACK, 'dstIP': TARGET, 'proto': 1},
                        'min_reduction': .8},
             'business': [{'name': 'normal', 'match': {'srcIP': LEGAL}, 'max_loss': 0}],
-            'include_packet_trace': True}
+            }
 
 
 def test_window_only_preserves_all_packets_and_spacing(context):
@@ -37,17 +37,17 @@ def test_window_only_preserves_all_packets_and_spacing(context):
     context['window']['pcap_info'] = {'path': '/also-not-read', 'name': 'other.pcap'}
     report = verify(rate(), context)
     assert report['passed'], report
-    assert report['effect']['execution']['input_packets'] == 11
-    assert report['effect']['packet_trace'][-1]['time_seconds'] == pytest.approx(1.1)
-    assert report['traffic_evidence']['window_id'] == 'current'
+    rows, _, _ = load_traffic(context)
+    assert len(rows) == 11
+    assert rows[-1]['ts'] == pytest.approx(1.1)
     window = context['window']
     with patch('pathlib.Path.rglob', side_effect=AssertionError('No source scan')), \
          patch('hashlib.sha256', side_effect=AssertionError('No hash computation')):
         bridge = verify_plan(rate(), **inputs_for(context))
-    assert bridge['verification']['passed'], bridge
-    assert bridge['plan'] == rate()
+    assert bridge['passed'], bridge
+    assert 'plan' not in bridge and 'context' not in bridge
     assert not {'plan_sha256', 'context_sha256', 'request_sha256', 'verifier_source_refs'} & bridge.keys()
-    assert bridge['evidence_refs'] == [report['traffic_evidence']]
+    assert 'evidence_refs' not in bridge
     assert context_from_window(window, **{key: value for key, value in inputs_for(context).items() if key != 'window'})['window'] == window
 
 
@@ -56,8 +56,8 @@ def test_upstream_hash_metadata_is_ignored(context):
     evidence['source_pcap_sha256'] = 'unused upstream value'
     evidence['source_capture']['sha256'] = 'a different unused value'
     report = verify_plan(rate(), **inputs_for(context))
-    assert report['verification']['passed'], report
-    assert 'sha256' not in report['evidence_refs'][0]
+    assert report['passed'], report
+    assert 'sha256' not in str(report)
 
 
 @pytest.mark.parametrize('key', ['raw_pcap', 'source_window', 'pcap', 'pcaps'])
@@ -65,7 +65,7 @@ def test_old_context_paths_rejected_even_with_valid_window(context, key):
     context[key] = '/full-experiment.pcap'
     report = verify(rate(), context)
     assert report['passed'] is False
-    assert report['effect']['findings'][0]['code'] == 'WINDOW_INPUT_INVALID'
+    assert '输入整理未完成' in report['issues'][0]['phenomenon']
 
 
 @pytest.mark.parametrize('cohort', ['attack', 'business', 'components'])
@@ -91,7 +91,7 @@ def test_invalid_upstream_evidence_fails_closed(context, mutation):
         evidence['victim_ip'] = window['victim_ip']
     report = verify(rate(), context)
     assert report['passed'] is False
-    assert any(report[level]['status'] == 'fail' for level in ('range', 'effect'))
+    assert report['issues']
 
 
 def test_only_window_path_and_real_records_are_needed_for_statistical_input(context):
@@ -104,8 +104,8 @@ def test_only_window_path_and_real_records_are_needed_for_statistical_input(cont
     evidence['source_capture'] = {'path': evidence['source_capture']['path']}
     report = verify(rate(), context)
     assert report['passed'], report
-    assert report['traffic_evidence']['packet_count'] == 11
-    assert report['traffic_evidence']['size_bytes'] == Path(evidence['source_capture']['path']).stat().st_size
+    assert report['attacks']['icmp']['samples'] == 10
+    assert report['business']['normal']['samples'] == 1
     window.pop('capture')
     assert verify(rate(), context)['passed']
 
@@ -114,7 +114,7 @@ def test_public_entry_normalizes_cohorts_once(context):
     from verify.inputs.cohorts import attacks, business
     with patch('verify.inputs.window.attacks', wraps=attacks) as attack_parser, \
          patch('verify.inputs.window.business', wraps=business) as business_parser:
-        assert verify_plan(rate(), **inputs_for(context))['verification']['passed']
+        assert verify_plan(rate(), **inputs_for(context))['passed']
     assert attack_parser.call_count == business_parser.call_count == 1
 
 

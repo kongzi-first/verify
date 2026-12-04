@@ -51,12 +51,10 @@ class SynRateOnlyTests(unittest.TestCase):
         self.assertEqual((parsed.actions[0].action, parsed.actions[0].variant),
                          ('tcp_syn_rate_defend', 'target_rate_only'))
         report = verify(plan, self.context())
-        self.assertEqual(report['range']['status'], 'skipped')
+        self.assertEqual(report['method'], 'statistical')
         self.assertNotIn('semantics', report)
         self.assertFalse(report['passed'])
-        self.assertEqual(report['effect']['status'], 'unknown')
-        self.assertEqual(report['effect']['findings'][0]['code'],
-                         'NATIVE_SYN_RATE_EFFECT_UNMODELED')
+        self.assertIn('SYN告警阈值不能等同于限速处置', report['issues'][0]['phenomenon'])
 
     def test_extra_first_packet_command_is_rejected(self):
         plan = candidate()
@@ -72,7 +70,7 @@ class SynRateOnlyTests(unittest.TestCase):
             parse_plan(plan)
         report = verify(candidate(), self.context('first_packet_check'))
         self.assertNotIn('semantics', report)
-        self.assertEqual(report['effect']['status'], 'unknown')
+        self.assertIn('SYN告警阈值不能等同于限速处置', report['issues'][0]['phenomenon'])
 
 
 if __name__ == '__main__':

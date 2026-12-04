@@ -32,7 +32,7 @@ def _context_from_window(window, suspicious, A, B, thresholds=None):
 def prepare_context(context):
     """Normalize W, A/B and labels once at the verification boundary."""
     if not isinstance(context, dict): raise ValueError('context 必须是字典')
-    allowed = {'window', 'attack', 'attacks', 'business', 'scope_note', 'include_packet_trace'}
+    allowed = {'window', 'attack', 'attacks', 'business', 'scope_note'}
     if context.keys() - allowed:
         raise ValueError('不支持独立流量输入或额外 context 字段: ' + ', '.join(sorted(context.keys() - allowed)))
     attack_rows, business_rows = attacks(context), business(context)

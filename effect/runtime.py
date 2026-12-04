@@ -3,7 +3,7 @@ from dataclasses import replace
 from copy import deepcopy
 import math
 from ..rules.model import Rule
-from .actions import ListDecisionAction
+from .actions import ListDecisionAction, Decision
 from .models import bind_actions, definition
 
 MODEL_VERSION = 'state-match-action-1'
@@ -49,7 +49,8 @@ def execution_rules(policy):
     return tuple(rules)
 
 
-def replay(policy, rows, *, initial_state=None, window_start=None, include_trace=False):
+def replay(policy, rows, *, initial_state=None, window_start=None,
+           export_state=False, diagnostics=False, on_packet=None):
     ordered = execution_rules(policy)
     store, actions = bind_actions(replace(policy, actions=ordered), initial_state, window_start)
     owners = {action.id: action for action in actions}
@@ -59,7 +60,7 @@ def replay(policy, rows, *, initial_state=None, window_start=None, include_trace
     saved = initial_state or {}
     origin = saved.get('__time_origin__')
     if origin is None and rows: origin = rows[0].get('ts_unix', rows[0]['ts']) - rows[0]['ts']
-    dropped, dropped_by, packet_details, emitted = [], [], [], []
+    dropped, dropped_by, emitted = [], [], []
     same_events = list(saved.get('__events__', ())) == list(policy.events)
     event_base = saved.get('__event_base__', 0) if same_events else (
         rows[0]['ts_unix'] - origin - rows[0]['ts'] if rows and 'ts_unix' in rows[0] else 0)
@@ -104,7 +105,7 @@ def replay(policy, rows, *, initial_state=None, window_start=None, include_trace
         # drops the packet. Local observers only run when their action is reached.
         store.observe_at('ingress', packet)
         owner, exemptions = None, set()
-        trace = {} if include_trace else None
+        decisions = []
         current_module = None
         for action in actions:
             if owner is not None:
@@ -115,16 +116,18 @@ def replay(policy, rows, *, initial_state=None, window_start=None, include_trace
                 store.observe_at('before:' + current_module, packet)
             params = action.params
             if (not action.enabled or stamp < params.get('valid_from', -math.inf) or
-                    stamp >= params.get('valid_until', math.inf) or
-                    '*' in exemptions or action.id in exemptions or action.module in exemptions):
+                    stamp >= params.get('valid_until', math.inf)):
+                decisions.append((action.id, Decision(reason='disabled')))
+                continue
+            if '*' in exemptions or action.id in exemptions or action.module in exemptions:
                 continue
             store.observe_at('before:' + action.id, packet)
             decision = action.process(packet)
-            if trace is not None:
-                trace[action.id] = {'reason': decision.reason, 'dropped': decision.dropped}
+            decisions.append((action.id, decision))
             exemptions.update(decision.exempt)
-            emitted.extend({'packet_index': packet_index, 'action_id': action.id, **event}
-                           for event in decision.events)
+            if diagnostics:
+                emitted.extend({'packet_index': packet_index, 'action_id': action.id, **event}
+                               for event in decision.events)
             if decision.dropped:
                 owner = decision.owner or action.id
                 if owner not in owners or owners[owner].states.get('list') is not action.states.get('list'):
@@ -136,38 +139,27 @@ def replay(policy, rows, *, initial_state=None, window_start=None, include_trace
         if current_module is not None and owner is None:
             store.observe_at('after:' + current_module, packet)
         if owner is None: store.observe_at('egress', packet)
-        dropped.append(owner is not None)
-        dropped_by.append(owner)
-        if trace is not None: packet_details.append(trace)
-    visible = {action.id: action.report(len(rows)) for action in actions if not action.id.startswith('__list:')}
-    state_after = {'__states__': store.snapshot(), '__time_origin__': origin,
+        if on_packet is not None: on_packet(packet, owner, decisions)
+        if diagnostics:
+            dropped.append(owner is not None)
+            dropped_by.append(owner)
+    output = {'issues': sorted({issue for action in actions for issue in action.issues()})}
+    if export_state:
+        output['state_after'] = {'__states__': store.snapshot(), '__time_origin__': origin,
                    '__event_index__': event_index, '__watermark__': previous,
                    '__events__': deepcopy(list(policy.events)), '__event_base__': event_base,
                    '__actions__': {a.id: {'enabled': a.enabled, 'parameters': deepcopy(a.params),
                                          'configuration': deepcopy(a.rule.parameters),
                                          'trigger': deepcopy(a.trigger)} for a in actions}}
-    gaps = sorted({gap for item in visible.values() for gap in item['evidence_gaps']})
-    assumptions = ['未确认的模块顺序采用显式默认模型；不等同于设备执行顺序',
-                   '挑战输出为模拟事件；固定PCAP不会自动产生客户端响应或重传',
-                   '无维护状态时从零历史开始；静态名单和令牌初值按配置初始化',
-                   '未绑定设备突发容量时令牌桶默认容纳一秒速率额度',
-                   '仅统计报文通过/丢弃；分片重组检查不追溯修改之前报文的决定']
-    if any(action.params.get('bandwidth_mode') == 'loose' for action in actions):
-        assumptions.append('宽松限速采用单包跨额度透支模型；未确认1908固件的宽松模式及多CPU配额细节')
-    if any(action.rule.action == 'tcp_ack_session_check' and action.params.get('mode') != 'strict' for action in actions):
-        assumptions.append('ACK宽松检查按序列连续性学习；默认序列前向容差65535字节，可由sequence_window配置')
-    if any(action.rule.action == 'native_http_behavior' for action in actions):
-        assumptions.append('HTTP按重组后的请求头计数；多周期采用时间基准对齐的连续完整窗口')
-        assumptions.append('其他方法按非GET/POST分类；多消息按一次重组输出含多个请求判定，未覆盖所有设备异常分类')
-    if any(action.rule.variant == 'static' and action.rule.command == 'anti-ddos blacklist/bypass-item' for action in actions):
-        assumptions.append('全局静态名单采用最长前缀优先，同前缀后配置优先；未确认为1908固件冲突规则')
-    return {'dropped': dropped, 'dropped_by': dropped_by, 'actions': visible,
-            'packet_details': packet_details, 'emitted_events': emitted, 'state_after': state_after,
-            'evidence_gaps': gaps,
+    if diagnostics:
+        output.update({'dropped': dropped, 'dropped_by': dropped_by,
+            'actions': {action.id: action.diagnostics(len(rows)) for action in actions if not action.id.startswith('__list:')},
+            'emitted_events': emitted,
+            'evidence_gaps': output['issues'],
             'execution': {'model_version': MODEL_VERSION, 'mode': 'state_match_action',
                           'action_order': [r.id for r in ordered if not r.id.startswith('__list:')],
                           'plan_order': [r.id for r in ordered], 'order_source': policy.order_source,
                           'device_order_verified': policy.device_order_verified, 'states': store.describe(),
                           'input_packets': len(rows), 'model_dropped_packets': sum(dropped),
-                          'model_forwarded_packets': len(rows) - sum(dropped),
-                          'assumptions': assumptions}}
+                          'model_forwarded_packets': len(rows) - sum(dropped)}})
+    return output

@@ -39,7 +39,7 @@ def episode(report_path, wire, lease):
     result = {'schema': SCHEMA, 'verification_ref': report_ref, 'prediction': report.get('prediction'),
               'native_plan': report['plan'],
               'pre_window': inputs['window']['time_range_Client_unix'], 'timing': timing, 'post_windows': []}
-    if not report['verification']['passed']:
+    if not report['passed']:
         return {**result, 'status': 'predeployment_rejected', 'reason': 'No configuration was authorized by this check'}
     if lease is None:
         return {**result, 'status': 'not_applied', 'reason': 'No matching configuration acknowledgement'}

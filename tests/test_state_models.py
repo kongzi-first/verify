@@ -8,7 +8,7 @@ from verify.rules.native import parse_plan
 from verify.rules.matching import matches
 from verify.rules.symbolic import compare_spaces
 from verify.effect.models import bind_actions
-from verify.effect.runtime import replay
+from verify.tests.replay_fixture import replay
 from verify.effect.states import FragmentState
 from verify.pipeline import _verify
 from verify.tests.test_sequential import (
@@ -291,8 +291,8 @@ def test_mixed_native_filter_and_limiter_can_cover_different_attacks(tmp_path):
                'business': [{'name': 'dns', 'match': {'srcIP': LEGAL}, 'max_loss': 0}]}
     result = _verify(chain(payload_plan(), rate('udp')), context)
     assert result['passed'], result
-    assert result['effect']['attacks']['fixed']['model_dropped_samples'] == 20
-    assert result['effect']['attacks']['random']['model_dropped_samples'] == 19
+    assert result['attacks']['fixed']['blocked'] == 20
+    assert result['attacks']['random']['blocked'] == 19
 
 
 def test_configuration_withdrawal_and_stable_priority():

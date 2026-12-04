@@ -12,7 +12,7 @@ from verify.rules.native import parse_plan
 from verify.rules.check import _range
 from verify.pipeline import _verify as verify
 from verify.tests.window_fixture import window_for
-from verify.effect.runtime import replay
+from verify.tests.replay_fixture import replay
 from verify.rules.symbolic import compare_spaces
 from verify.tests.test_sequential import chain, payload_plan, rate
 
@@ -76,10 +76,10 @@ class StaticFilters(unittest.TestCase):
                          ('ruleB', 'tcp', [], 30))
         context = {'attacks': [{'name': 'udp', 'goal': 'selective_drop',
                                'match': {'dstIP': TARGET, 'proto': 17, 'srcPort': 123}}]}
-        result = {'range': _range(parse_plan(policy), context)}
-        self.assertEqual(result['range']['action_order'], ['ruleB', 'ruleA'])
-        self.assertEqual(result['range']['rules'],
-                         [{'id': 'ruleB', 'priority': 30}, {'id': 'ruleA', 'priority': 70}])
+        parsed = parse_plan(policy)
+        self.assertEqual(parsed.action_ids, ('ruleB', 'ruleA'))
+        result = _range(parsed, context)
+        self.assertTrue(result['attacks']['udp']['covered'])
 
     def test_zone_intersects_broad_or_missing_destination(self):
         policy = parse_plan(filters(('ruleA', 'tcp', ['destination-ip ip 192.168.120.0 24'], 1)))
@@ -239,19 +239,19 @@ class StaticFilters(unittest.TestCase):
                 'business': [{'name': 'same_port_legal', 'match': {**common, 'srcIP': '192.168.110.10'},
                               'max_loss': .01}]}
             result = verify(plan, context)
-            self.assertEqual([result[level]['status'] for level in ('range', 'effect')],
-                             ['pass', 'skipped'])
+            self.assertTrue(result['passed'], result)
+            self.assertEqual(result['method'], 'deterministic')
             self.assertNotIn('EFFECT_PROFILE_MISSING', str(result))
             single = filters(('attackSource', 'udp', ['source-ip ip 198.18.0.0 24',
                               'source-port equal 123', 'destination-port equal 18082'], 8))
             single_result = verify(single, context)
-            self.assertEqual(single_result['range']['status'], 'pass')
-            self.assertEqual(single_result['effect']['status'], 'skipped')
+            self.assertTrue(single_result['passed'])
+            self.assertEqual(single_result['method'], 'deterministic')
             # Broaden the source to include legal traffic: business loss must fail.
             harmful = deepcopy(plan)
             harmful['definition_commands'] = [line.replace('198.18.0.0 24', '0.0.0.0 0')
                                               for line in harmful['definition_commands']]
-            self.assertEqual(verify(harmful, context)['range']['status'], 'fail')
+            self.assertFalse(verify(harmful, context)['passed'])
 
 
 if __name__ == '__main__':

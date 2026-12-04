@@ -1,11 +1,8 @@
-"""Range analysis of the same rules used by simulation, without stateful-drop inference."""
+"""Deterministic attack coverage and business overlap using unified rules."""
+from ..feedback import result
 from .symbolic import compare_spaces, symbolic_supported
-
-
-def _finding(code, evidence, impact, suggestion, *, example=None):
-    value = {'code': code, 'evidence': evidence, 'impact': impact, 'suggestion': suggestion}
-    if example is not None: value['example'] = example
-    return value
+from .matching import matches
+from ..effect.runtime import execution_rules
 
 
 def is_static(policy):
@@ -17,46 +14,52 @@ def is_static(policy):
                for rule in policy.actions)
 
 
-def _range(policy, context, timing_ms=None):
-    attacks, business = context['attacks'], context.get('business', [])
-    findings, details = [], {}
-    for attack in attacks:
-        if not attack.get('match') or attack.get('unsupported_fields'):
-            details[attack['name']] = {'status': 'unknown', 'summary': '缺少可表达的攻击范围'}
+def describe_packet(packet):
+    return '、'.join(f'{key}={value}' for key, value in packet.items())
+
+
+def _range(policy, context):
+    attacks, business, issues = {}, {}, []
+    failed = incomplete = False
+    # Business overlap does not depend on attack hypotheses: compute once.
+    described = [item for item in context.get('business', []) if item.get('match')]
+    comparison = compare_spaces(policy, None, described)
+    for item in context.get('business', []):
+        name = item['name']
+        if not item.get('match'):
+            business[name] = {'overlap': None}
+            incomplete = True
+            issues.append({'group': name, 'phenomenon': f'业务{name}未提供匹配范围，本项未验证。'})
+            continue
+        overlap = next(entry['overlap'] for entry in comparison['business_overlap'] if entry['service'] == name)
+        business[name] = {'overlap': overlap is not None}
+        if overlap is not None:
+            failed = True
+            rule = next(rule for rule in execution_rules(policy) if matches(overlap, rule.match))
+            issues.append({'group': name, 'phenomenon': f'业务{name}与丢弃范围相交。',
+                           'reason': f'{rule.id}的过滤条件覆盖该业务；反例：{describe_packet(overlap)}。'})
+    if not context.get('business'):
+        incomplete = True
+        issues.append({'phenomenon': '未提供业务范围，本次未验证业务冲突。'})
+    for attack in context['attacks']:
+        name, selector = attack['name'], attack.get('match')
+        if not selector or attack.get('unsupported_fields'):
+            attacks[name] = {'covered': None}
+            incomplete = True
+            issues.append({'group': name, 'phenomenon': f'攻击{name}未提供可计算的匹配范围，本项未验证。'})
             continue
         profile = attack.get('packet_profile') or {}
-        selector = attack['match']
         fragments = (isinstance(selector, dict) and selector.get('frag') and
-                     isinstance(profile.get('first_ip_length'), int) and
-                     isinstance(profile.get('last_ip_length'), int))
+                     isinstance(profile.get('first_ip_length'), int) and isinstance(profile.get('last_ip_length'), int))
         scopes = [{**selector, 'fragment_position': position, 'ip_len': profile[field]}
                   for position, field in ((1, 'first_ip_length'), (3, 'last_ip_length'))] if fragments else [selector]
-        described = [item for item in business if item.get('match')]
-        compared = [compare_spaces(policy, scope, described, timing_ms) for scope in scopes]
-        inside = next((part['attack_inside'] for part in compared if part['attack_inside'] is not None), None)
-        outside = next((part['attack_outside'] for part in compared if part['attack_outside'] is not None), None)
-        status = 'fail' if inside is None else 'unknown' if outside is not None else 'pass'
-        if inside is None or outside is not None:
-            findings.append(_finding('ATTACK_OUTSIDE_POLICY' if inside is None else 'ATTACK_COVERAGE_PARTIAL',
-                '攻击范围未完全覆盖', '部分攻击不被规则匹配', '调整策略范围', example=outside))
-        for index, rule in enumerate(policy.actions):
-            if not any(part['rules'][index]['attack_inside'] is not None for part in compared):
-                findings.append(_finding('NATIVE_RULE_ATTACK_DISJOINT', f'规则 {rule.id} 与攻击范围无交集',
-                                         '该规则不处理此攻击分量', '结合其他分量检查规则用途'))
-        for item in described:
-            overlap = next((entry['overlap'] for part in compared for entry in part['business_overlap']
-                            if entry['service'] == item['name'] and entry['overlap'] is not None), None)
-            if overlap is not None:
-                status = 'fail'
-                findings.append(_finding('BUSINESS_SCOPE_OVERLAP', f"业务 {item['name']} 与丢弃范围相交",
-                                         '存在确定性业务误伤', '调整规则范围', example=overlap))
-        if not business or len(described) != len(business):
-            if status == 'pass': status = 'unknown'
-            findings.append(_finding('BUSINESS_SPACE_MISSING', '缺少完整业务范围',
-                                     '无法检查业务冲突', '提供业务匹配范围'))
-        details[attack['name']] = {'status': status, 'summary': '比较攻击覆盖与业务冲突'}
-    statuses = [item['status'] for item in details.values()]
-    status = 'fail' if 'fail' in statuses else 'unknown' if not statuses or 'unknown' in statuses else 'pass'
-    return {'status': status, 'summary': '统一规则的确定性范围分析', 'findings': findings,
-            'attacks': details, 'action_order': list(policy.action_ids),
-            'rules': [{'id': rule.id, 'priority': rule.priority} for rule in policy.actions]}
+        comparisons = [compare_spaces(policy, scope, []) for scope in scopes]
+        outside = next((part['attack_outside'] for part in comparisons if part['attack_outside'] is not None), None)
+        attacks[name] = {'covered': outside is None}
+        if outside is not None:
+            failed = True
+            issues.append({'group': name, 'phenomenon': f'攻击{name}存在未覆盖范围。',
+                           'reason': f'反例未匹配任何丢弃规则：{describe_packet(outside)}。'})
+    return result('deterministic', passed=not failed and not incomplete,
+                  summary='确定性验证未通过。' if failed else '确定性验证未完成全部检查。' if incomplete else '确定性验证通过。',
+                  attacks=attacks, business=business, issues=issues)

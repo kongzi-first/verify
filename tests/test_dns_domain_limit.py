@@ -56,10 +56,9 @@ def test_exact_domain_native_plan_separates_same_source_dns(tmp_path):
     assert parser.call_count == 20  # Each UDP DNS message is parsed once.
     assert app_parser.call_count == 0
     assert result['passed'] is True
-    assert [result[level]['status'] for level in ('range', 'effect')] == [
-        'skipped', 'pass']
+    assert result['method'] == 'statistical'
     bad = {**plan, 'normalized_actions': [{**plan['normalized_actions'][0],
         'parameters': {'domain': 'lab.test', 'rate_pps_per_cpu': 1}}]}
     bad_report = verify(bad, context)
     assert bad_report['passed'] is False
-    assert bad_report['range']['status'] == 'fail'  # Metadata disagrees with the native command.
+    assert '命令解析未完成' in bad_report['issues'][0]['phenomenon']

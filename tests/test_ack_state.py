@@ -7,7 +7,7 @@ import unittest
 
 from verify.effect.states import TriggerState
 from verify.rules.native import parse_plan
-from verify.effect.runtime import replay
+from verify.tests.replay_fixture import replay
 from verify.effect.models import bind_actions
 from verify.effect.states.tcp import ConnectionState
 
@@ -167,14 +167,14 @@ class ACKStateTests(unittest.TestCase):
                     suspicious=W['attack_detection']['evidence']['suspicious_packet_offsets'],
                     A=[{'name':'ACK','match':{'dstIP':TARGET,'proto':6,'srcPort':51000},'min_reduction':.99}],
                     B=[{'name':'business','match':{'dstIP':TARGET,'proto':6,'srcPort':50000},'max_loss':.01}])
-            envelope=verify(W);result=envelope['verification']
-            self.assertGreaterEqual(envelope['timing_ms']['effect_replay'],0)
-            self.assertLessEqual(envelope['timing_ms']['effect_replay'],envelope['timing_ms']['effect'])
+            envelope=verify(W);result=envelope
+            self.assertGreaterEqual(envelope['timing_ms']['execute'],0)
+            self.assertLessEqual(envelope['timing_ms']['execute'],envelope['timing_ms']['total'])
             self.assertTrue(result['passed'],result)
-            self.assertEqual(result['effect']['model_reduction'],1.)
-            self.assertEqual(result['effect']['business']['business']['model_loss_rate'],0.)
+            self.assertEqual(result['attacks']['ACK']['rate'],1.)
+            self.assertEqual(result['business']['business']['rate'],0.)
             W['observer_state'][ZONE]['watermark']=102.05
-            self.assertFalse(verify(W)['verification']['passed'])
+            self.assertFalse(verify(W)['passed'])
 
 
 if __name__=='__main__':unittest.main()

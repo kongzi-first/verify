@@ -50,11 +50,8 @@ def test_current_deterministic_binding_passes_without_verifier_packet_read(tmp_p
     verifier_api()
     with patch(VERIFIER_PACKAGE + '.pipeline.load_traffic', side_effect=AssertionError('range must not read W')):
         report = read_checked(verify_current_binding(binding, tmp_path/'predeploy'))
-    assert report['verification']['passed']
-    assert report['verification']['range']['status'] == 'pass'
-    assert report['verification']['effect']['status'] == 'skipped'
-    assert 'semantics' not in report['verification'] and 'semantics' not in report['timing_ms']
-    assert report['schema_version'] == 'kt2-predeploy-verification-2'
+    assert report['passed']
+    assert report['method'] == 'deterministic'
 
 
 def test_zero_history_ack_reports_effect_and_blocks_missed_targets(tmp_path):
@@ -62,10 +59,8 @@ def test_zero_history_ack_reports_effect_and_blocks_missed_targets(tmp_path):
     with pytest.raises(ValueError, match='Predeployment verification did not pass'):
         verify_current_binding(binding, tmp_path/'predeploy')
     report = json.loads((tmp_path/'predeploy/verification.json').read_text())
-    assert not report['verification']['passed']
-    assert report['verification']['effect']['status'] == 'fail'
-    assert report['verification']['effect']['findings'][0]['code'] == 'EFFECT_TARGET_MISSED'
-    assert report['verification']['effect']['model_reduction'] == 0.
+    assert not report['passed']
+    assert all(item['rate'] == 0 for item in report['attacks'].values())
 
 
 def test_worker_never_constructs_native_executor_after_failed_verification(tmp_path):
@@ -86,7 +81,7 @@ def test_public_input_rejects_replaced_labels_and_unsupported_legacy_arguments(t
     inputs = prepare_inputs(binding, tmp_path/'window')
     inputs['window']['attack_detection']['evidence']['suspicious_packet_offsets'] = {'0': []}
     report = verify_plan(binding['native_plan'], **inputs)
-    assert not report['verification']['passed']
-    assert report['verification']['range']['findings'][0]['code'] == 'VERIFICATION_INPUT_INVALID'
+    assert not report['passed']
+    assert '输入整理未完成' in report['issues'][0]['phenomenon']
     with pytest.raises(TypeError):
         verify_plan(binding['native_plan'], window=inputs['window'], result={}, four_business=True)

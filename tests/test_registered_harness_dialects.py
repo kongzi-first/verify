@@ -112,11 +112,10 @@ class HarnessDialectTests(unittest.TestCase):
                     suspicious=window['attack_detection']['evidence']['suspicious_packet_offsets'],
                     A=[{'name': 'uncreated_ACK', 'match': {'dstIP': TARGET, 'proto': 6, 'tcp_ack': 1}, 'min_reduction': .99}],
                     B=[{'name': 'business', 'match': {'dstIP': TARGET, 'proto': 6, 'dstPort': 80, 'srcPort': 47000}, 'max_loss': .01}])
-                value = report['verification']
+                value = report
                 self.assertFalse(value['passed'])
-                self.assertEqual(value['effect']['status'], 'unknown', value)
-                self.assertNotEqual(value['effect']['findings'][0]['code'], 'NATIVE_ACK_SESSION_EFFECT_UNMODELED')
-                self.assertEqual(value['effect']['model_reduction'], 0.)
+                self.assertIn('没有正常业务', str(value['issues']))
+                self.assertEqual(value['attacks']['uncreated_ACK']['rate'], 0.)
 
 
 if __name__ == '__main__':unittest.main()

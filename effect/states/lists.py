@@ -14,10 +14,10 @@ class AddressListState:
         self.entries[:] = [entry for entry in self.entries
                            if entry.get('expires_at') is None or stamp < entry['expires_at']]
 
-    def add(self, selector, stamp, *, ttl=None, owner=None, decision='drop', exempt=()):
+    def add(self, selector, stamp, *, ttl=None, owner=None, decision='drop', exempt=(), reason=''):
         self.entries.append({'match': dict(selector), 'created_at': stamp,
                              'expires_at': None if ttl is None else stamp + ttl,
-                             'owner': owner, 'decision': decision, 'exempt': list(exempt)})
+                             'owner': owner, 'decision': decision, 'exempt': list(exempt), 'reason': reason})
 
     def remove(self, selector=None, owner=None):
         self.entries[:] = [entry for entry in self.entries

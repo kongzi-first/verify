@@ -14,6 +14,7 @@ class TokenBucketState:
         tokens, previous = self.buckets.get(key, (self.capacity, stamp))
         tokens = min(self.capacity, tokens + max(0, stamp - previous) * self.rate)
         accepted = tokens >= cost or allow_debt and tokens > 0
+        self.latest = {'tokens': tokens, 'cost': cost}
         self.buckets[key] = (tokens - cost if accepted else tokens, stamp)
         return accepted
 

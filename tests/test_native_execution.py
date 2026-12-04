@@ -7,7 +7,7 @@ import pytest
 import dpkt
 
 from verify.rules.native import parse_plan
-from verify.effect.runtime import replay
+from verify.tests.replay_fixture import replay
 from verify.effect.states.streams import HTTPStreamState
 from verify.tests.test_native_state_lifecycle import native, udp
 from verify.tests.test_sequential import tcp, TARGET, ATTACK, LEGAL, write_pcap
@@ -390,5 +390,5 @@ def test_native_http_full_public_verification_produces_numeric_effect(tmp_path):
     W = window_for(path)
     result = verify_plan(plan, window=W, suspicious=W['attack_detection']['evidence']['suspicious_packet_offsets'],
         A=[{'name': 'http', 'min_reduction': .8}], B=[{'name': 'normal', 'match': {'srcIP': LEGAL}, 'max_loss': 0}])
-    assert result['verification']['passed'], result['verification']['effect']
-    assert result['verification']['effect']['model_reduction'] == pytest.approx(10 / 12)
+    assert result['passed'], result
+    assert result['attacks']['http']['rate'] == pytest.approx(10 / 12)

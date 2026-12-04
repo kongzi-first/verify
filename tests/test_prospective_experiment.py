@@ -64,8 +64,8 @@ def test_deterministic_prediction_exists_before_dispatch_and_counts_earlier_prep
     with patch('harness_learning_v1.native_adapters.controller', side_effect=AssertionError('No native dispatch')):
         source = verify_current_binding(binding, tmp_path/'verification')
     report = read_checked(source)
-    assert report['verification']['passed']
-    assert report['verification']['effect']['status'] == 'skipped'
+    assert report['passed']
+    assert report['method'] == 'deterministic'
     assert report['prediction']['leakage_rate'] == 0
     assert report['prediction']['false_positive_rate'] == 0
     assert report['prediction']['predeployment_diagnostic']
@@ -135,7 +135,7 @@ def test_early_close_does_not_count_later_windows_as_the_same_policy(tmp_path):
     prediction = {'leakage_rate': 0., 'false_positive_rate': 0.}
     path = tmp_path/'verification.json'
     source = write_once(path, {'input_ref': inputs, 'plan': plan,
-        'verification': {'passed': True}, 'prediction': prediction})
+        'passed': True, 'prediction': prediction})
     write_once(tmp_path/'verification-timing.json', {'verification_ref': source})
     receipt = write_once(tmp_path/'receipt.json', {'received_at_unix': 10})
     latest = write_once(tmp_path/'latest.json', {'received_at_unix': 12.5})
@@ -169,7 +169,7 @@ def test_report_pairs_one_frozen_prediction_with_three_future_outcomes_without_r
     inputs = write_once(folder/'inputs.json', {'window': {'time_range_Client_unix': [6, 8]}})
     prediction = {'leakage_rate': .02, 'false_positive_rate': 0.}
     report = write_once(folder/'verification.json', {'input_ref': inputs, 'plan': plan,
-        'verification': {'passed': True}, 'prediction': prediction})
+        'passed': True, 'prediction': prediction})
     write_once(folder/'verification-timing.json', {'verification_ref': report, 'observation_to_verdict_ms': 200,
         'preparation_ms': 100, 'verification_total_ms': 120})
     receipt = write_once(folder/'receipt.json', {'received_at_unix': 10})

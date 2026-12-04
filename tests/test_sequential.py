@@ -14,7 +14,7 @@ from verify.rules.model import Rule, Policy
 from verify.rules.native import parse_plan
 from verify.pipeline import _verify as verify
 from verify.tests.window_fixture import window_for, inputs_for
-from verify.effect.runtime import replay
+from verify.tests.replay_fixture import replay
 from verify.inputs.window import _context_from_window as context_from_window
 
 TARGET = '192.168.120.20'
@@ -334,7 +334,6 @@ class EndToEnd(unittest.TestCase):
             context = {'window': window_for(capture, labels={
                            '0': lambda ip: ip.p == 1 and ip.src == socket.inet_aton(ATTACK),
                            '1': lambda ip: ip.p == 17 and ip.src == socket.inet_aton(ATTACK)}),
-                       'include_packet_trace': True,
                        'attacks': [{'name': 'icmp', 'match': {'srcIP': ATTACK, 'proto': 1},
                                     'goal': 'packet_rate_reduction', 'min_reduction': .8},
                                    {'name': 'udp', 'match': {'srcIP': ATTACK, 'proto': 17},
@@ -343,13 +342,13 @@ class EndToEnd(unittest.TestCase):
             plan = chain(rate(), rate('udp'))
             result = verify(plan, context)
             self.assertTrue(result['passed'], result)
-            self.assertEqual(len(result['effect']['packet_trace']), 41)
+            self.assertEqual(result['attacks']['icmp']['samples'] + result['attacks']['udp']['samples'] + result['business']['dns']['samples'], 41)
             context['window']['attack_info'] = [
                 {'attack_type': 'ICMP-Flood', 'protocol': 'ICMP'},
                 {'attack_type': 'UDP-Flood', 'protocol': 'UDP'}]
             bridge = verify_plan(plan, **inputs_for(context))
-            self.assertEqual(bridge['evidence_refs'][0]['packet_count'], 41)
-            self.assertEqual(bridge['verification']['effect']['execution']['action_order'], ['step1', 'step2'])
+            self.assertEqual(bridge['attacks'], result['attacks'])
+            self.assertEqual(parse_plan(plan).action_ids, ('step1', 'step2'))
 
     def test_malformed_context_is_structured_failure(self):
         for context in [None, {'attacks': []}, {'business': [{'name': 'x'}, {'name': 'x'}]}]:
@@ -370,12 +369,12 @@ class EndToEnd(unittest.TestCase):
                        'attack': {'name': 'flood', 'goal': 'packet_rate_reduction',
                                   'match': {'srcIP': ATTACK}, 'min_reduction': 0},
                        'business': [{'name': 'normal', 'match': {'srcIP': LEGAL}, 'max_loss': .6}]}
-            a = verify(rate(), context)['effect']
-            b = verify(rate('udp'), {**context, 'attack': {**context['attack'], 'goal': 'bandwidth_reduction'}})['effect']
-            combined = verify(chain(rate(), rate('udp')), context)['effect']
-            self.assertEqual((a['status'], b['status']), ('pass', 'pass'))
-            self.assertEqual(combined['status'], 'fail')
-            self.assertEqual(combined['business']['normal']['model_loss_rate'], 1.)
+            a = verify(rate(), context)
+            b = verify(rate('udp'), {**context, 'attack': {**context['attack'], 'goal': 'bandwidth_reduction'}})
+            combined = verify(chain(rate(), rate('udp')), context)
+            self.assertTrue(a['passed'] and b['passed'])
+            self.assertFalse(combined['passed'])
+            self.assertEqual(combined['business']['normal']['rate'], 1.)
 
     def test_multi_label_window_is_rejected_when_incomplete(self):
         window = {'victim_ip': TARGET,
@@ -386,9 +385,9 @@ class EndToEnd(unittest.TestCase):
         context = context_from_window(window, {'0': [], '1': []}, [{'name': 'icmp'}, {'name': 'udp'}], [])
         self.assertEqual(len(context['attacks']), 2)
         self.assertTrue(all('pcap' not in a for a in context['attacks']))
-        report = verify_plan(chain(rate(), rate('udp')), window=window, suspicious={'0': [], '1': []}, A=context['attacks'], B=[])['verification']
+        report = verify_plan(chain(rate(), rate('udp')), window=window, suspicious={'0': [], '1': []}, A=context['attacks'], B=[])
         self.assertFalse(report['passed'])
-        self.assertEqual(report['effect']['status'], 'fail')
+        self.assertIn('输入整理未完成', report['issues'][0]['phenomenon'])
 
     def test_mixed_chain_replays_fragments_with_upstream_labels(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -423,7 +422,7 @@ class EndToEnd(unittest.TestCase):
             context, capture, markers = prepare_context(context)
             result = _check_loaded(policy_actions(original, parse_plan(rate()).actions[0]),
                                    context, load_traffic(context, capture=capture, markers=markers))
-            self.assertEqual(result['status'], 'pass', result)
+            self.assertTrue(result['passed'], result)
             self.assertEqual(result['attacks']['fragment']['samples'], 2)
             self.assertEqual(result['business']['normal_frag']['samples'], 2)
 

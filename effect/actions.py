@@ -1,5 +1,5 @@
 """Actions select no traffic themselves: match selects, execute queries/mutates state."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import re
 from ..rules.matching import matches
 from .states.store import group_key
@@ -12,6 +12,7 @@ class Decision:
     exempt: tuple[str, ...] = ()
     events: tuple[dict, ...] = ()
     reason: str = ''
+    facts: dict = field(default_factory=dict)
 
 
 class Action:
@@ -46,7 +47,18 @@ class Action:
         if not self.enforcing:
             self.execute(row)
             return Decision(reason='detect_only')
-        return self.execute(row)
+        decision = self.execute(row)
+        if not decision.reason: decision = replace(decision, reason='check_passed')
+        if decision.reason.startswith('below_') and 'trigger' in self.states:
+            trigger = self.states['trigger']
+            readings = []
+            if trigger.pps is not None:
+                readings.append(f"当前{trigger.counter.count('all') / trigger.window:g}pps，阈值{trigger.pps:g}pps")
+            if trigger.kbps is not None:
+                readings.append(f"当前{trigger.counter.bytes.get('all', 0) * 8 / 1000 / trigger.window:g}Kbps，阈值{trigger.kbps:g}Kbps")
+            facts = {'check': f"触发窗口{trigger.window:g}秒；" + '；'.join(readings)}
+            decision = replace(decision, facts=facts)
+        return decision
 
     @property
     def enforcing(self):
@@ -82,26 +94,29 @@ class Action:
                 if kind in self.states: self.states[kind].idle_timeout = changes['idle_timeout']
         self.params.update(changes)
 
-    def block_source(self, source, stamp):
+    def block_source(self, source, stamp, *, reason=''):
         if not self.enforcing or not self.params.get('blacklist', True): return
         self.states['list'].add({'srcIP': source, 'dstIP': self.rule.target}, stamp,
-                                ttl=self.params.get('blacklist_ttl'), owner=self.id)
+                                ttl=self.params.get('blacklist_ttl'), owner=self.id, reason=reason)
         self.trigger.setdefault('blacklist_at_seconds', {}).setdefault(source, stamp)
 
-    def report(self, total):
+    def diagnostics(self, total):
         trigger = self.states.get('trigger')
         if trigger:
             self.trigger.update(triggered=trigger.active, first_trigger_seconds=trigger.first_trigger,
                                 peak_pps=trigger.counter.peak_packets / trigger.window,
                                 peak_kbps=trigger.counter.peak_bytes * 8 / 1000 / trigger.window)
-        sessions = self.states.get('connections')
-        if sessions: self.gaps.update(sessions.issues)
         return {'received_packets': self.received, 'candidate_packets': self.candidates,
                 'model_dropped_packets': self.direct_dropped + self.blacklist_dropped,
                 'direct_dropped_packets': self.direct_dropped,
                 'shared_blacklist_dropped_packets': self.blacklist_dropped,
                 'skipped_packets': total - self.received, 'trigger': self.trigger,
-                'evidence_gaps': sorted(self.gaps)}
+                'evidence_gaps': self.issues()}
+
+    def issues(self):
+        sessions = self.states.get('connections')
+        if sessions: self.gaps.update(sessions.issues)
+        return sorted(self.gaps)
 
 
 class DropAction(Action):
@@ -109,7 +124,11 @@ class DropAction(Action):
         trigger = self.states.get('trigger')
         if trigger is not None and not trigger.active: return Decision(reason='below_filter_trigger')
         if self.params.get('blacklist'): self.block_source(row['srcIP'], row['ts'])
-        return Decision(True, reason='matched_drop')
+        selector = self.rule.match if isinstance(self.rule.match, dict) else {}
+        fields = {'srcIP': '源地址', 'dstIP': '目的地址', 'proto': '协议', 'srcPort': '源端口', 'dstPort': '目的端口'}
+        condition = '、'.join(f'{label}={selector[key]}' for key, label in fields.items()
+                             if key in selector and isinstance(selector[key], (str, int)))
+        return Decision(True, reason='matched_drop', facts={'check': condition} if condition else {})
 
 
 class ExemptAction(Action):
@@ -128,7 +147,8 @@ class ListDecisionAction(Action):
             active=active if self.params.get('generated') else None)
         if not entry: return Decision(reason='not_listed')
         return Decision(entry.get('decision', 'drop') == 'drop', entry.get('owner'),
-                        tuple(entry.get('exempt', ())), reason='address_list')
+                        tuple(entry.get('exempt', ())), reason='address_list',
+                        facts={'origin_reason': entry.get('reason', ''), 'exempt': entry.get('exempt', ())})
 
 
 class ListUpdateAction(Action):
@@ -149,31 +169,46 @@ class RateControlAction(Action):
         cost = row.get('size', 0) if self.params['cost_unit'] == 'bytes' else 1
         accepted = self.states['bucket'].try_consume(group_key(row, self.params), row['ts'], cost,
             allow_debt=self.params.get('bandwidth_mode') == 'loose')
-        return Decision(not accepted, reason='within_rate' if accepted else 'rate_exceeded')
+        unit = self.params.get('configured_unit', 'pps')
+        rate = self.states['bucket'].rate
+        if unit in {'Kbps', 'kbps'}: rate *= 8 / 1000
+        elif unit == 'bps': rate *= 8
+        return Decision(not accepted, reason='within_rate' if accepted else 'rate_exceeded', facts={
+            **self.states['bucket'].latest, 'group_by': '、'.join(self.params.get('group_by', ['srcIP'])),
+            'rate': rate, 'unit': unit, 'cost_unit': '字节' if self.params['cost_unit'] == 'bytes' else '令牌'})
 
 
 class ConnectionControlAction(Action):
     def execute(self, row):
         flows = self.states['flows']
         annotated, flow = flows.latest
-        if flow is None: return Decision()
+        if flow is None: return Decision(reason='no_connection')
         behavior = self.states['behavior']
         key = annotated['connection']
         admitted = behavior.sets['admitted']
         # Closed/expired sessions release capacity, including while no new SYN arrives.
         admitted.intersection_update(flows.live_keys)
-        if key in admitted: return Decision()
+        if key in admitted: return Decision(reason='existing_admitted')
         new = annotated.get('new_connection', False)
-        if not new: return Decision(key in behavior.sets['rejected'], reason='existing_flow')
+        if not new:
+            previous = behavior.records['rejection_reasons'].get(key)
+            if previous: return Decision(True, reason=previous['reason'], facts=previous['facts'])
+            return Decision(key in behavior.sets['rejected'], reason='existing_flow')
         group = group_key(row, self.params)
         groups = behavior.records['groups']
         live = sum(groups.get(k) == group for k in admitted)
         rejected = self.params.get('max_connections') is not None and live >= self.params['max_connections']
+        facts = {'count': live, 'threshold': self.params['max_connections']} if rejected else {}
+        reason = 'connection_limit'
         if not rejected and 'bucket' in self.states:
             rejected = not self.states['bucket'].try_consume(group, row['ts'])
+            if rejected:
+                reason = 'connection_rate_exceeded'
+                facts = {'count': self.states['bucket'].latest['tokens'], 'threshold': 1}
         behavior.sets['rejected' if rejected else 'admitted'].add(key)
         if not rejected: groups[key] = group
-        return Decision(rejected, reason='connection_limit' if rejected else 'connection_admitted')
+        else: behavior.records['rejection_reasons'][key] = {'reason': reason, 'facts': facts}
+        return Decision(rejected, reason=reason if rejected else 'connection_admitted', facts=facts)
 
 
 class ConnectionRateCheckAction(Action):
@@ -182,24 +217,28 @@ class ConnectionRateCheckAction(Action):
         if not row.get('new_connection'): return Decision()
         count = self.states['counter'].add(group_key(row, self.params), row['ts'])
         exceeded = count > self.params['connection_num'] and self.states['trigger'].active
-        if exceeded: self.block_source(row['srcIP'], row['ts'])
-        return Decision(exceeded, reason='source_connection_rate' if exceeded else 'connection_observed')
+        if exceeded:
+            self.block_source(row['srcIP'], row['ts'], reason=f"每源{self.params['interval_seconds']}秒内新建{count}条连接，超过{self.params['connection_num']}条")
+        return Decision(exceeded, reason='source_connection_rate' if exceeded else 'connection_observed',
+                        facts={'count': count, 'threshold': self.params['connection_num']})
 
 
 class FirstPacketAction(Action):
     def execute(self, row):
         flow = self.states['flows'].latest[1]
-        if not self.states['trigger'].active or flow is None: return Decision()
+        if not self.states['trigger'].active: return Decision(reason='below_trigger')
+        if flow is None: return Decision(reason='check_passed')
         history = self.states['first']
         key = row['connection']
         if key not in history.selected:
             history.remember(key, row)
-            return Decision(True, reason='first_packet')
+            return Decision(True, reason='first_packet', facts={'check': f"要求同报文在{self.params['lower_ms']}至{self.params['upper_ms']}ms内重传；本次为首包"})
         seq, flags, start = history.selected[key]
         retransmission = (seq == row.get('tcp_seq') and flags == row.get('tcp_flags') and
                 self.params['lower_ms'] / 1000 <= row['ts'] - start <= self.params['upper_ms'] / 1000)
         if not retransmission: history.remember(key, row)
-        return Decision(not retransmission, reason='retransmission_window' if retransmission else 'first_packet')
+        return Decision(not retransmission, reason='retransmission_window' if retransmission else 'first_packet',
+                        facts={'check': f"距记录首包{(row['ts'] - start) * 1000:g}ms，要求{self.params['lower_ms']}至{self.params['upper_ms']}ms且序列/标志相同"})
 
 
 class SynackAction(Action):
@@ -207,7 +246,9 @@ class SynackAction(Action):
         flows = self.states['flows']
         self.trigger['observed_initiated_flows'] = len(flows.initiated)
         initiated = (row.get('srcIP'), row.get('srcPort'), row.get('dstPort')) in flows.initiated
-        return Decision(self.states['trigger'].active and not initiated, reason='synack_source_check')
+        if not self.states['trigger'].active: return Decision(reason='below_trigger')
+        return Decision(not initiated, reason='synack_source_check',
+                        facts={'check': '有本机发起连接记录' if initiated else '没有本机发起连接记录'})
 
 
 class SourceAuthAction(Action):
@@ -251,14 +292,15 @@ class SessionCheckAction(Action):
             threshold = self.params.get('abnormal_count', self.params.get('max_packets', 1))
             if count >= threshold:
                 if clean and active and self.params.get('blacklist', False):
-                    self.block_source(row['srcIP'], row['ts'])
+                    self.block_source(row['srcIP'], row['ts'], reason=f"ACK异常源行为计数{count}，阈值{threshold}")
                 invalid = True
             elif self.params.get('behavior') == 'high_rate':
                 invalid = False
         reason = ('detect_only' if not clean else 'below_trigger' if not active else
                   'abnormal_source' if invalid and self.params.get('behavior') == 'high_rate' else
                   'uncreated_ACK' if invalid else 'observed_session')
-        return Decision(clean and active and invalid, reason=reason)
+        return Decision(clean and active and invalid, reason=reason,
+                        facts={'check': observed.get('reason', '会话关联')})
 
 
 class ACKSessionAction(SessionCheckAction):
@@ -310,7 +352,9 @@ class ACKSessionAction(SessionCheckAction):
             record['ok'] = 0
         invalid = record.get('fail', 0) > self.params.get('fail_times', 5)
         invalid |= repeats > self.params.get('retransfer_times', 100)
-        return Decision(invalid, reason='loose_session_rejected' if invalid else 'loose_session_check')
+        return Decision(invalid, reason='loose_session_rejected' if invalid else 'loose_session_check', facts={
+            'failures': record.get('fail', 0), 'fail_limit': self.params.get('fail_times', 5),
+            'repeats': repeats, 'repeat_limit': self.params.get('retransfer_times', 100)})
 
 
 class SessionAction(Action):
@@ -335,18 +379,18 @@ class SessionAction(Action):
         count = self.states['counter'].add(state['source'], row['ts'])
         if ('destination_active' in self.states['behavior'].sets['flags'] and
                 count >= self.params.get('illegal_session_num', 1)):
-            self.block_source(state['source'], row['ts'])
+            self.block_source(state['source'], row['ts'], reason=f"TLS异常会话计数{count}，阈值{self.params.get('illegal_session_num', 1)}")
             self.trigger.update(triggered=True)
             if self.trigger['first_trigger_seconds'] is None:
                 self.trigger['first_trigger_seconds'] = row['ts']
             return True
         return False
 
-    def report(self, total):
+    def issues(self):
         for state in self.states['application'].connections.values():
             if state.get('tls_capture_gap') or state.get('http_capture_gap'):
                 self.gaps.add('本动作可见TCP流存在重组缺口或不支持的协议记录')
-        return super().report(total)
+        return super().issues()
 
 
 class TLSAction(SessionAction):
@@ -395,7 +439,8 @@ class HTTPAction(SessionAction):
         else: candidates.discard(row['connection'])
         if len(candidates) >= self.params['concurrent_connections']:
             for key in candidates:
-                self.block_source(self.states['flows'].connections[key]['source'], row['ts'])
+                self.block_source(self.states['flows'].connections[key]['source'], row['ts'],
+                                  reason=f"慢POST候选连接{len(candidates)}条，阈值{self.params['concurrent_connections']}条")
             self.trigger.update(triggered=True)
             if self.trigger['first_trigger_seconds'] is None: self.trigger['first_trigger_seconds'] = row['ts']
             return Decision(True, reason='http_slow_post')
@@ -416,9 +461,9 @@ class HTTPBehaviorAction(Action):
         while completed:
             source, end, periods = completed.popleft()
             if self.states['trigger'].active and all(self.exceeds(values) for values in periods):
-                self.mark_source(source, end)
+                self.mark_source(source, end, periods=periods)
 
-    def mark_source(self, source, stamp):
+    def mark_source(self, source, stamp, *, periods=None):
         if (not self.enabled or not self.enforcing or
                 not self.params.get('valid_from', -float('inf')) <= stamp <
                     self.params.get('valid_until', float('inf'))):
@@ -426,7 +471,20 @@ class HTTPBehaviorAction(Action):
         blocked = self.states['behavior'].records['blocked_until']
         if stamp >= blocked.get(source, -float('inf')):
             blocked[source] = stamp + self.params.get('blacklist_ttl', 1200)
-            self.block_source(source, stamp)
+            values = (periods[0] if periods else self.states['statistics'].measure(
+                source, stamp - self.states['statistics'].seconds + 1e-12, stamp + 1e-12))
+            names = {'post_method': 'POST方法比例', 'other_method': '其他方法比例', 'high_frequency': '高频请求',
+                     'large_resource': '大资源请求', 'multi_method': '多消息会话'}
+            if self.rule.variant == 'multi_method':
+                reason = f"HTTP多消息异常连接{self.states['counter'].count(source)}条，阈值{self.params['illegal_session_num']}条"
+            else:
+                reason = (f"HTTP{names[self.rule.variant]}：代表窗口请求{values['total']}次、匹配{values['matched']}次；"
+                          f"计数阈值{self.params.get('request_number', self.params.get('min_request_number'))}")
+            if periods: reason += f'，连续{len(periods)}个完整窗口满足条件'
+            if 'illegal_ratio_percent' in self.params:
+                reason += f"，比例阈值{self.params['illegal_ratio_percent']}%"
+            self.states['behavior'].records['ban_reason'][source] = reason
+            self.block_source(source, stamp, reason=reason)
 
     def execute(self, row):
         statistics = self.states['statistics']
@@ -469,13 +527,14 @@ class HTTPBehaviorAction(Action):
                 self.mark_source(source, row['ts'])
         blocked = (row.get('dstIP') == self.rule.target and
                    row['ts'] < behavior.records['blocked_until'].get(row.get('srcIP'), -float('inf')))
-        return Decision(blocked, reason='http_source_behavior' if blocked else 'http_request_observed')
+        return Decision(blocked, reason='http_source_behavior' if blocked else 'http_request_observed',
+                        facts={'origin_reason': behavior.records['ban_reason'].get(row.get('srcIP'), '')} if blocked else {})
 
-    def report(self, total):
+    def issues(self):
         if self.rule.variant == 'large_resource' and any(not value['known'] for samples in
                 self.states['statistics'].samples.values() for value in samples.values()):
             self.gaps.add('大资源检查存在缺少响应大小且没有已观测资源记录的请求')
-        return super().report(total)
+        return super().issues()
 
 
 class ProtocolCheckAction(Action):
@@ -517,10 +576,10 @@ class ProtocolCheckAction(Action):
         if trigger is not None and not trigger.active:
             return Decision(reason='below_trigger')
         if invalid and self.params.get('blacklist'):
-            self.block_source(row['srcIP'], row['ts'])
+            self.block_source(row['srcIP'], row['ts'], reason='协议异常检查：' + '、'.join(checks))
         if invalid and 'bucket' in self.states:
             accepted = self.states['bucket'].try_consume(group_key(row, self.params), row['ts'])
-            return Decision(not accepted, reason='anomaly_rate_control')
+            return Decision(not accepted, reason='anomaly_rate_control', facts={'check': '、'.join(checks)})
         trigger = self.states.get('trigger')
         return Decision(invalid and (trigger is None or trigger.active),
-                        reason='protocol_anomaly' if invalid else 'protocol_valid')
+                        reason='protocol_anomaly' if invalid else 'protocol_valid', facts={'check': '、'.join(checks)})
