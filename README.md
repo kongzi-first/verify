@@ -1,119 +1,158 @@
-# 验证器
+# 下发前验证器
 
-## 获取代码与在其他电脑安装
+验证器将配置解析为统一的 state–match–action 规则，绑定可复用状态，
+组织执行顺序，再计算攻击拦截和正常业务报文损失。
 
-此目录作为独立 Git 仓库管理。仓库包含验证代码、vendor 后端、示例、测试和实验脚本；
-`experiments/results/`、`test_result/`、抓包文件、缓存及本机配置由 `.gitignore` 排除，
-它们仍保留在原电脑，不随 Git 克隆或更新。
+唯一在线入口：
 
-安装 Python 3.10 或更新版本后，在其他电脑执行：
+~~~python
+from verify.deployment import verify_plan
 
-```bash
-git clone <远程仓库地址> verify
-cd verify
+result = verify_plan(plan, window=W, suspicious=labels, A=A, B=B)
+~~~
+
+W 使用 online-window-v4；A/B 由上游独立提供；labels 是按攻击分量分组的
+PCAP 原始记录偏移。标签只用于结果统计，不参与检测、连接学习或封禁决定。
+阈值可写在 A/B 中，或使用入口的 thresholds 参数绑定。
+
+## 当前处理流程
+
+1. inputs 将 W、标签、A/B 和阈值整理并在入口校验一次；后续直接使用规范化结果。
+2. rules 解析原生命令或显式模型配置，统一输出 Policy.actions 中的 Rule。
+3. 对纯静态且可符号表达的丢弃规则，默认用 NDD 检查范围覆盖和业务冲突，不读取 PCAP。
+4. 其他配置读取完整 W，绑定状态并按执行计划回放一次。
+5. 按攻击分量、业务通道汇总决定，返回简短结论、指标、现象/归因和耗时。
+
+混合策略不再先抽取静态子集要求它独自覆盖全部攻击。
+不再维护 components/rules/actions 三种内部表达；历史输入只在解析入口转换。
+不扫描源码，不计算或验证源码、配置、请求及流量文件哈希。
+不再检查固定抓包文件名、重复大小/包数字段或十秒/十万包采集上限；
+统计样本数来自实际读取的 W。仍检查标签是否指向真实记录、
+策略与目标是否一致，以及实际命令和状态参数能否被模型解释。
+
+MCP 保留为可选后端，通过 compare_spaces(..., backend='mcp') 调用；
+线上不自动运行双算法并检查一致性。过滤器根据实际命令解析，
+不再依赖旧编译器 schema 的固定端口数量、单对象模板或接口前提清单。
+
+## 当前输出
+
+verify_plan 直接返回 passed、method、summary、attacks、business、issues、timing_ms。
+不再包裹 verification.range/effect，不回传 plan、context、文件引用、全部动作计数或逐包轨迹。
+不会自动写报告文件。需要文字时使用 from verify.deployment import brief，调用 brief(result)。
+
+确定性结果按攻击给出 covered、按业务给出 overlap，失败时附相关规则和一个反例。
+统计性结果按攻击给出 samples/blocked/rate/minimum，按业务给出 samples/dropped/rate/maximum；
+rate 和目标使用0至1的比例，brief 转成百分比。这些是模型报文指标，不是应用请求成功率。
+issues 说明现象，并按实际处置路径给出主要原因和包数；每项保留前三条主要原因，
+其余保留合计包数。一个漏过包只计入一条完整放行路径，不会因多个检查而重复计数。
+正常输入的规模固定时，输出不随抓包包数、状态历史或挑战次数增长。
+无样本、无阈值或未完成的机制直接说明具体未验证项，同时保留已计算指标。
+
+耗时使用毫秒：input、parse、read、execute、summary、total；确定性验证用range替代read/execute。
+这些是不重叠的本次耗时阶段。单次调用不输出p95，p95由调用方汇总多次total计算。
+旧格式调用方需要读取新字段，不提供第二套旧报告兼容层。
+
+## 动作与状态
+
+match 选中流量；action 查询或修改已绑定的状态，返回继续、丢弃、
+指定检查豁免或挑战事件。令牌是否足够属于限速 action 的执行逻辑。
+
+状态包括：地址名单、令牌桶、窗口统计、触发恢复、TCP 连接、
+请求比例与连续周期统计、首包记录、认证状态、分片关联重组、TCP 流重组及 HTTP/DNS/TLS 应用状态。
+固定地址、协议、端口及单包载荷过滤可以没有状态。
+
+模型表达覆盖需求 PDF 的前八类：地址封禁、黑白名单、字段过滤、
+限速与连接保护、首包与认证、会话与源行为、分片与协议异常、应用层防护。
+具体原生命令接入和固件语义确认情况，与模型能够表达哪些机制分别说明；
+新增模型配置不代表已经确认华为 1908 的对应命令和实际效果。
+
+动作注册及状态依赖见 [effect/models.py](effect/models.py)，
+具体处置逻辑见 [effect/actions.py](effect/actions.py)。
+
+## 组合与观察位置
+
+原生显式动作链保留声明的离线顺序；原生过滤器保留当前 preference 升序模型。
+显式模型配置可指定模块阶段、阶段内优先级方向和观察点。
+默认模块顺序为 lists → filter → rate → tcp → application，仅作为模拟默认值。
+
+ingress 观察原始输入；before/after 模块观察到达相应位置的剩余流量；
+默认 before:规则ID 只在动作被执行时观察。egress 仅观察最终放行流量。
+动作处置可以改变状态，影响后续动作和后续报文。
+
+相同观察位置、共享范围和状态参数的观察器才能复用实例。
+连接/应用事实可共享，阈值相关的行为记录保持独立。
+令牌桶等处置状态通过 parameters.state_scopes 显式声明共享。
+动态名单检查也是执行计划中的动作，可由白名单和配置优先级控制。
+
+未知设备顺序不会被标记为已确认。挑战认证输出模拟事件；
+固定 PCAP 不会自行生成客户端响应、重传或新的报文。
+
+## 初始状态与窗口衔接
+
+所有机制统一采用：W.observer_state 提供维护状态时恢复，否则从零历史开始。
+零历史表示没有已有连接、计数或动态封禁；配置中的静态名单仍会加载，
+令牌桶按配置容量初始化。缺少窗口前状态不再阻止 ACK 模拟，
+ACK 阈值也不再限制为样例中的 500pps / 200000kbps。
+
+连接代际检查点使用 observed-tcp-generations-2，载荷身份直接保存十六进制内容。
+旧同观察对象 ACK 检查点仍可作为输入；只有显式调用 export_state=True 时，
+才计算并返回顶层 state_after，包含各状态实例、事件进度和时间基准。
+该结果可直接 JSON 序列化，并作为后续离线回放的 W.observer_state。
+跨窗口使用抓包的绝对时间保持计数、令牌和 TTL 连续；状态恢复不会覆盖新候选配置。
+候选回放的终态属于模型结果，不代表设备已经执行候选动作。
+TCP 状态不设两万代际或同四元组六十四代际的固定配额；配置 idle_timeout 时，
+按空闲时间关闭会话，并在关闭后保留一个超时区间以关联近期重传，随后回收。
+未指定超时则保留观察历史，不推断设备的默认回收时间。
+
+detect-only 保留状态学习，不丢包、不写入动态封禁。切换到该模式时，
+执行计划自动生成的名单检查暂停使用该动作产生的封禁；切回清洗模式后，
+仍在有效期内的封禁恢复作用。独立配置的名单由自身配置控制。
+
+## 原生命令接入与已知边界
+
+命令本身用于识别动作，不再要求特定实验 profile、固定行序或 normalized_actions。
+后者存在时仅核对命令的解释与参数，并保留其显式离线动作链顺序。
+过滤器引用、preference、多个载荷偏移及 \\xHH 字节转义使用同一规则模型；
+过滤器和限速等命令可以出现在同一防护区域。
+
+已接入全局 IPv4 黑白名单及掩码/撤销、区域黑名单、临时动态封禁/撤销、
+目的端口组逐源限速、TCP 新建连接限速、协议异常和 ICMP 分片处置。
+SYN 基本/高级源认证、ACK strict/auto/默认宽松检查、每源新建连接数检查，
+以及 HTTP POST/其他方法比例、高频请求、大资源、多消息检查均已绑定执行器，
+可输出逐包决定和统计结果；不再仅识别命令后统一返回“未建模”。
+connection-num 按每源在区间内的新建连接数处理，不能解释为并发连接上限。
+单独 SYN 告警阈值仍不能推导出丢弃处置。
+
+原生配置和显式模型共用状态及执行流程；HTTP 策略共享流重组和请求解析，
+各自保留比例/周期统计。ACK 宽松记录与严格握手证据分离。
+名单 TTL、源认证有效期、ACK 检查次数从相应全局命令绑定。
+实际 CLI 解析范围见 [rules/native.py](rules/native.py)，
+状态参数绑定及模拟默认值见 [effect/models.py](effect/models.py)。默认结果不再重复附带整段模拟假设；
+不能把模型可执行等同于已通过 1908 固件实测。
+
+首包模型已修正为：首包丢弃，同报文在配置重传区间内重传时放行，
+区间外再次视为首包。依据本地保存的华为《TCP防御策略》说明；
+整体模块顺序和具体固件参数仍以明确绑定的设备规则为准。
+分片重组结果已接入后续 TCP/UDP/DNS 检查；报文决定保持因果性，
+不会在最后一个分片到达后追溯修改前面分片的决定。
+
+样本或参数缺失时具体指出未验证项；已有指标继续报告。已证明存在覆盖问题或指标未达标时，
+指出对应现象及归因。只有要求的检查全部完成且达标时 passed 才为 true。
+
+## 安装与调用
+
+~~~bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install -e '.[test]'
-python -m pytest -q
-python -c "from verify.deployment import verify_plan; print('verify import OK')"
-```
+python -m pip install -e .
+python -c "from verify.deployment import verify_plan; print('verify_plan ready')"
+~~~
 
-Windows 的虚拟环境激活命令为 `.venv\Scripts\activate`。
-发行包名为 `kt2-verify`，Python 导入名仍为 `verify`。安装后不要求仓库位于 `/mnt/kt2`，
-仓库目录也可以使用其他名称；在线调用入口和输入契约保持不变。
+Python 3.10+；安装后导入名为 verify。代码目录作为独立 Git 仓库管理。
+运行依赖为 dd 和 dpkt；验证器调用不需要真实设备、打流程序或大模型。
+调用方负责提供 W、可疑包标记、A/B、候选配置及检查所需的指标目标。
 
-以后获取更新，在仓库中执行 `git pull --ff-only`。
-在修改验证代码后，可用 `git status` 查看改动，`git add <文件>` 后执行
-`git commit -m "描述修改"`，最后 `git push` 同步到远程仓库。
-
-如果没有远程仓库，也可在原电脑导出已有提交：
-
-```bash
-git bundle create ../verify.bundle --all
-```
-
-将 `verify.bundle` 复制到其他电脑，执行 `git clone /路径/verify.bundle verify`，即可得到
-代码及完整提交历史；这个离线方法不需要 GitHub 账号。
-
-**环境边界：**核心验证器和 vendor 后端可以独立安装。Harness 编译器联调、
-真实打流和华为设备实验还需要本仓库之外的 `local-knowledge`、`ensp-traffic-lab`、
-SSH 配置与实验设备。四个依赖这些外部组件的测试模块会在组件缺失时明确跳过；
-完整 kt2 环境中仍执行这些测试。报告绘图可额外安装 `python -m pip install -e '.[report]'`。
-
-此前 Harness 场景实验使用其专用观测片段，并非默认 1 秒／1,000 包的在线告警封窗链路。
-仓库包含这些实验程序，不表示在线采集器已经接入同一输入契约。
-
-## 调用入口
-
-唯一在线入口为 `verify.deployment.verify_plan(native_plan, window=W, suspicious=labels, A=A, B=B)`。
-没有独立命令行流量入口。只有 W 提供原始包；A 为上游攻击范围，B 为可信业务范围，
-`suspicious` 为按攻击 observation_index 分组的 PCAP 原始记录偏移。
-
-W 使用 online-window-v4，绑定绝对路径、大小、SHA256、包数及时间范围。
-A/B 不从待验证配置反推。缺少证据或不支持的模型不会被当作通过。
-
-## 目录
-
-```text
-verify/
-├── deployment.py       唯一对外入口
-├── pipeline.py         验证调度与结果汇总
-├── inputs/             窗口契约、A/B检查、包读取
-├── rules/              配置解析、字段和匹配、确定性范围验证
-├── effect/             逐包回放、状态与动作模型、效果统计
-├── experiments/        实验入口、计时、真实抓包统计、报告
-├── tests/              离线测试
-└── vendor/             NDD/MCP后端
-```
-
-规则相关代码统一放在 rules，不再单独设 plans、deterministic、common 或 utils 目录。
-旧的顶层内部模块已移除，不提供旧路径转发；调用方直接使用新模块位置。
-
-## 在线流程
-
-1. `inputs/window.py`、`inputs/cohorts.py` 检查并整理窗口、标记、A/B 和阈值。
-2. `rules/native.py`、`rules/filters.py` 解析实际配置命令。
-3. `pipeline.py` 调度范围验证与效果验证。
-4. `rules/check.py` 通过 `rules/symbolic.py` 调用 vendor 下的 NDD/MCP，检查 A 的覆盖及 B 的冲突，
-   不读取 PCAP；纯确定性规则的效果阶段不执行。
-5. 统计、有状态规则通过 `inputs/traffic.py` 读取完整 W，`effect/runtime.py` 按时间执行动作链，
-   `effect/evaluation.py` 按上游可疑标记和未标记业务包统计模型损失。
-
-输出只有 range、effect 两项验证结果。输入转换不是额外的验证级别。
-
-## 动作模型与公共模块
-
-- `effect/actions.py`：静态过滤、限速、首包、SYNACK、HTTP、TLS 等动作实现及工厂。
-- `rules/matching.py`、`rules/fields.py`：实际包匹配、字段标准化。
-- `effect/traffic_state.py`、`effect/tls.py`：通用效果模型内部的连接、HTTP/TLS 状态与协议重组；不是 Harness 的攻击特征提取入口。
-- `effect/ack_action.py`：ACK 丢弃判定。
-- `effect/ack_state.py`：ACK 速率确认、恢复、状态快照。
-- `effect/tcp_sessions.py`：ACK 模型的 SYN 代际、握手确认、序列关联和 FIN/RST 跟踪。
-- `effect/dns.py`：保留按源与 CPU 分桶的 DNS 限速模型，当前四场景不调用它。
-
-模型覆盖范围比某一次实验使用的动作更多。未用于四场景的动作模型仍保留。
-较早被逐包动作链替代的批量观察实现、旧 TLS 专用实验审计及旧结果图片导出已移除。
-
-## ACK 状态
-
-ACK 仅对当前 auto / 500pps / 200000kbps 配置提供同观察对象状态回放。
-W 携带 W 起点的紧凑检查点；验证器复制检查点并处理 W，不从可疑标记或 B 创建会话，
-不读取历史 PCAP。检查点不能包含 W 内未来事件。
-
-上游目前仍会读取历史快照构建检查点。这一实际准备开销纳入新实验计时，未在本次改动中
-重写为持久增量采集。整秒桶、触发确认、恢复与连接跟踪是软件模型，不等于精确固件实现。
-
-## Harness 接入与实验
-
-`local-knowledge/harness_learning_v1/verification.py` 封装本轮 review 的有限 W，
-在真实下发或 ACK 清洗激活前调用验证器，保存输入、结果、诊断和完整计时。
-Harness 的私有命名空间加载方式和对外入口保持不变；动态导入指向新的 inputs、rules、effect 子包。
-源码冻结覆盖这些子包的中间 __init__.py 以及实际模块。
-
-所有当前验证实验代码统一放在 `experiments/`；唯一实验 CLI 为 `experiments/run.py`。
-实验模式执行一个 W1 的下发前预测，然后与配置确认后的三个固定后续窗口比较。
-确定性策略额外执行实验用逐包数值预测；耗时单列且发生在下发前。
-普通在线入口仍沿用确定性范围验证、统计性效果验证的分工。
-
-详见 [实验流程及指标](experiments/README.md)。`experiments/results/` 中的历史原始证据、
-冻结源码是不可变实验记录，不是当前实验入口；本次没有重写历史结果或把旧抓包当成新实验。
+本仓库保留完整验证实现、NDD/MCP 后端和两个配置示例：
+[原生命令组合](examples/multi.plan.json)、[静态过滤器](examples/static-filters.plan.json)。
+实验编排、实测报告和回归测试已移出当前仓库；设备下发与下发后实测由外部流程负责。
+本地汇报资料不纳入 Git 跟踪。

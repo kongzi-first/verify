@@ -10,10 +10,6 @@ readme = "README.md"
 requires-python = ">=3.10"
 dynamic = ["dependencies"]
 
-[project.optional-dependencies]
-test = ["pytest>=7"]
-report = ["matplotlib>=3.5"]
-
 [tool.setuptools]
 packages = [
     "verify",
@@ -24,8 +20,6 @@ packages = [
     "verify.vendor",
     "verify.vendor.ndd",
     "verify.vendor.mcp",
-    "verify.experiments",
-    "verify.tests",
 ]
 package-dir = {verify = "."}
 include-package-data = false
@@ -35,6 +29,3 @@ dependencies = {file = ["requirements.txt"]}
 
 [tool.setuptools.package-data]
 verify = ["examples/*.json"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]

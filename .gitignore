@@ -13,8 +13,11 @@ build/
 dist/
 *.egg-info/
 
+# Local presentation material; keep the two configuration examples
+/examples/*
+!/examples/*.plan.json
+
 # Machine-local experiment output and packet captures
-/experiments/results/
 /test_result/
 *.pcap
 *.pcapng
